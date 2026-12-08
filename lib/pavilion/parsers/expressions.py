@@ -158,14 +158,24 @@ class BaseExprTransformer(PavTransformer):
             val1 = auto_type_convert(arg1.value)
             val2 = auto_type_convert(arg2.value)
             for arg, val in (arg1, val1), (arg2, val2):
-                if isinstance(val, str):
+                if val is None:
+                    raise ParserValueError(
+                        arg,
+                        "Math operation given a null value, but null isn't a "
+                        "valid numeric operand")
+                elif isinstance(val, str):
                     raise ParserValueError(
                         arg,
                         f"Math operation given string '{val}', but strings aren't valid "
                          "operands")
                 elif isinstance(val, list):
                     for subval in val:
-                        if isinstance(subval, str):
+                        if subval is None:
+                            raise ParserValueError(
+                                arg,
+                                "Math operation given a null value, but null isn't a "
+                                "valid numeric operand")
+                        elif isinstance(subval, str):
                             raise ParserValueError(
                                 arg,
                                 f"Math operation given string '{subval}', but strings aren't valid "

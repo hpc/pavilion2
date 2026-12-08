@@ -797,6 +797,17 @@ class ResultParserTests(PavTestCase):
 
         eval = result.evaluate_results(results, {'mysum': 'sum(foo.*.data)'})
 
+    def test_evaluate_none_operand_error(self):
+        """A null result used in arithmetic should produce a result error."""
+
+        with self.assertRaisesRegex(
+                pavilion.errors.ResultError,
+                "Math operation given a null value"):
+            result.evaluate_results(
+                {'missing_metric': None},
+                {'normalized_metric': 'missing_metric / 1000000.0'},
+                utils.IndentedLog())
+
     def test_result_command(self):
         """Make sure the result command works as expected, including the
         re-run option."""
