@@ -6,31 +6,12 @@ import pprint
 import re
 import traceback
 from io import StringIO
-from multiprocessing import Pool, get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
-
-def _pool(processes: int) -> Pool:
-    """Return a multiprocessing Pool for parsing result files.
-
-    Python 3.14+ defaults to the forkserver start method on Linux. Forkserver
-    child processes re-import modules, so they start with an empty plugin
-    registry and ``result_parsers.get_plugin`` raises ``KeyError`` mid-parse.
-    Use fork so children inherit the parent's registered result parsers; fork
-    is available on every Pavilion target platform (Linux) and was the
-    implicit default on Python <=3.13. Fall back to the default Pool if fork
-    is unavailable on a given platform.
-    """
-
-    try:
-        return get_context("fork").Pool(processes=processes)
-    except (ValueError, OSError):
-        return Pool(processes=processes)
-
 from pavilion.config import PavConfig
 from pavilion.result_parsers import ResultParser, get_plugin
-from pavilion.utils import IndentedLog
+from pavilion.utils import IndentedLog, create_fork_pool
 from .base import RESULT_ERRORS
 from ..errors import ResultError
 from .options import (PER_FILES, ACTIONS, MATCH_CHOICES, per_first,
@@ -190,7 +171,7 @@ configured for that test.
     # Don't fork if there's only one file to muck with.
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        with _pool(max_cpus) as pool:
+        with create_fork_pool(max_cpus) as pool:
             mapped_results = pool.map(process_file, file_tuples)
     else:
         log("Processing results in a single process.")

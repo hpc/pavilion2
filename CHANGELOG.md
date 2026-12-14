@@ -5,6 +5,17 @@ All notable changes to Pavilion will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed result parsing and test config resolution failing on Python 3.14 and later,
+  which changed the default multiprocessing start method from `fork` to `forkserver`.
+  Forkserver child processes re-import modules with an empty plugin registry, raising
+  `KeyError` in result parser and expression function plugins. Pavilion now explicitly
+  uses the `fork` start method for these internal worker pools (Linux only), as it did
+  on Python 3.13 and earlier.
+
 ## [2.6.2] - 2026-08-25
 
 ### Added

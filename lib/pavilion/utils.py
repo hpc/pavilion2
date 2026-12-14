@@ -6,6 +6,7 @@ plugins.
 
 import argparse
 import datetime as dt
+import multiprocessing.pool
 import os
 import re
 import shutil
@@ -748,6 +749,25 @@ def sort_table(sort_key, table_rows: List[dict]) -> List[dict]:
                          reverse=not sort_ascending)
 
     return sorted_rows
+
+
+def create_fork_pool(processes: int) -> multiprocessing.pool.Pool:
+    """Return a multiprocessing Pool using the ``fork`` start method.
+
+    Python 3.14+ defaults to the forkserver start method on Linux. Forkserver
+    child processes re-import modules, so they start with an empty plugin
+    registry and plugin ``get_plugin`` calls raise ``KeyError`` in the child.
+    Use fork so children inherit the parent's registered plugins (this was the
+    implicit default on Python <=3.13). Pavilion only targets Linux, where
+    fork is always available, so no fallback is provided; an error raised by
+    ``multiprocessing.get_context`` indicates a non-Linux platform.
+
+    :param processes: Number of worker processes in the pool.
+    :return: The fork-context multiprocessing Pool.
+    """
+
+    return multiprocessing.get_context("fork").Pool(processes=processes)
+
 
 class IndentedLog:
     """A logging object for writing indented, easy to follow logs."""
