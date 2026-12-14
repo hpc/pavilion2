@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fixed a race condition which caused result loggers to sometimes read tests' result files before
   they had been fully written, resulting in `null` results and missing keys in the result log.
+- Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
+  to run after extracting source archives.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when
