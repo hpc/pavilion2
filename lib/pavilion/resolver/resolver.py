@@ -11,8 +11,8 @@ import copy
 import io
 import logging
 import math
-import multiprocessing as mp
 import os
+from multiprocessing import Pool, get_context
 import pprint
 import re
 import sys
@@ -54,6 +54,23 @@ LOGGER = logging.getLogger('pav.' + __name__)
 TEST_VERS_RE = re.compile(r'^\d+(\.\d+){0,2}$')
 
 TestConfig = Dict
+
+
+def _pool(processes: int) -> Pool:
+    """Return a multiprocessing Pool for resolving test configs.
+
+    Python 3.14+ defaults to the forkserver start method on Linux. Forkserver
+    child processes re-import modules, so they start with an empty plugin
+    registry. Use fork so children inherit the parent's registered plugins;
+    fork is available on every Pavilion target platform (Linux) and was the
+    implicit default on Python <=3.13. Fall back to the default Pool if fork
+    is unavailable on a given platform.
+    """
+
+    try:
+        return get_context("fork").Pool(processes=processes)
+    except (ValueError, OSError):
+        return Pool(processes=processes)
 
 
 class ConfigInfo:
@@ -545,7 +562,7 @@ class TestConfigResolver:
         else:
             async_results = []
             proc_count = min(self.pav_cfg['max_cpu'], len(ptests))
-            with mp.Pool(processes=proc_count) as pool:
+            with _pool(proc_count) as pool:
                 for ptest in ptests:
                     aresult = pool.apply_async(ptest.resolve)
                     async_results.append((aresult, ptest))
