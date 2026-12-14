@@ -16,6 +16,7 @@ import pprint
 import re
 import sys
 from collections import defaultdict
+from multiprocessing import get_context
 from pathlib import Path
 from typing import List, IO, Dict, Tuple, NewType, Union, Any, Iterator, TextIO, Optional, Iterable
 
@@ -35,7 +36,7 @@ from pavilion.test_config import file_format
 from pavilion.test_config.file_format import (TEST_NAME_RE,
                                              KEY_NAME_RE)
 from pavilion.test_config.file_format import TestConfigLoader, TestSuiteLoader
-from pavilion.utils import create_fork_pool, union_dictionary
+from pavilion.utils import union_dictionary
 from pavilion.micro import first, listmap
 from pavilion.path_utils import append_to_path, exists
 from yaml_config import RequiredError, YamlConfigLoader
@@ -544,7 +545,10 @@ class TestConfigResolver:
         else:
             async_results = []
             proc_count = min(self.pav_cfg['max_cpu'], len(ptests))
-            with create_fork_pool(proc_count) as pool:
+            # Use fork, not the Python 3.14+ default forkserver: forkserver
+            # children re-import modules with an empty plugin registry.
+            # Pavilion is Linux-only, so fork is always available.
+            with get_context("fork").Pool(processes=proc_count) as pool:
                 for ptest in ptests:
                     aresult = pool.apply_async(ptest.resolve)
                     async_results.append((aresult, ptest))

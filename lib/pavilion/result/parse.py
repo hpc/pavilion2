@@ -6,12 +6,13 @@ import pprint
 import re
 import traceback
 from io import StringIO
+from multiprocessing import get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
 from pavilion.config import PavConfig
 from pavilion.result_parsers import ResultParser, get_plugin
-from pavilion.utils import IndentedLog, create_fork_pool
+from pavilion.utils import IndentedLog
 from .base import RESULT_ERRORS
 from ..errors import ResultError
 from .options import (PER_FILES, ACTIONS, MATCH_CHOICES, per_first,
@@ -171,7 +172,10 @@ configured for that test.
     # Don't fork if there's only one file to muck with.
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        with create_fork_pool(max_cpus) as pool:
+        # Use fork, not the Python 3.14+ default forkserver: forkserver
+        # children re-import modules with an empty plugin registry.
+        # Pavilion is Linux-only, so fork is always available.
+        with get_context("fork").Pool(processes=max_cpus) as pool:
             mapped_results = pool.map(process_file, file_tuples)
     else:
         log("Processing results in a single process.")
