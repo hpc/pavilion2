@@ -545,9 +545,6 @@ class TestConfigResolver:
         else:
             async_results = []
             proc_count = min(self.pav_cfg['max_cpu'], len(ptests))
-            # Use fork, not the Python 3.14+ default forkserver: forkserver
-            # children re-import modules with an empty plugin registry.
-            # Pavilion is Linux-only, so fork is always available.
             with get_context("fork").Pool(processes=proc_count) as pool:
                 for ptest in ptests:
                     aresult = pool.apply_async(ptest.resolve)

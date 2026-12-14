@@ -172,9 +172,6 @@ configured for that test.
     # Don't fork if there's only one file to muck with.
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        # Use fork, not the Python 3.14+ default forkserver: forkserver
-        # children re-import modules with an empty plugin registry.
-        # Pavilion is Linux-only, so fork is always available.
         with get_context("fork").Pool(processes=max_cpus) as pool:
             mapped_results = pool.map(process_file, file_tuples)
     else:
