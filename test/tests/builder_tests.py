@@ -8,8 +8,9 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
-from pavilion import builder, arguments, wget, plugins, commands
+from pavilion import builder, arguments, wget, plugins, commands, extract
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
 from pavilion.errors import TestRunError, TestBuilderError
 from pavilion.status_file import STATES
@@ -163,6 +164,16 @@ class BuilderTests(PavTestCase):
             file = pathlib.Path(file)
             self._cmp_files(test_archives/file,
                             test.builder.path/file.name)
+
+    def test_tar_extract_ignores_missing_mode(self):
+        """Ensure Python's data-filtered tar members can be extracted."""
+
+        tar = object.__new__(extract.FixedTarFile)
+        tar._umask = 0o022
+
+        # Python 3.14's default tarfile extraction filter sets directory
+        # modes to None. Pavilion must leave those permissions unchanged.
+        tar.chmod(SimpleNamespace(mode=None), self.pav_cfg.working_dir)
 
     def test_create_file(self):
         """Check that build time file creation is working correctly."""

@@ -78,6 +78,11 @@ class FixedTarFile(tarfile.TarFile):
     def chmod(self, tarinfo, targetpath) -> None:
         """Chmod, minus umask bits."""
 
+        # Python 3.14's default ``data`` extraction filter sets directory
+        # modes to None. This tells tarfile to leave their permissions alone.
+        if tarinfo.mode is None:
+            return
+
         if hasattr(os, 'chmod'):
 
             if self._umask is not None:
