@@ -1191,7 +1191,12 @@ be set by the scheduler plugin as soon as it's known."""
             script.newline()
             script.command('spack env deactivate &>/dev/null')
             script.comment('Activate spack environment.')
-            script.command('spack env activate -d .')
+            # Build installations and their database belong to the shared
+            # builder directory. The run build is a symlinked copy, so it
+            # must use the environment which created those installations.
+            spack_env_dir = ('.' if stype == 'build' else
+                             self.builder.path.resolve().as_posix())
+            script.command('spack env activate -d {}'.format(spack_env_dir))
             script.command('if [ -z $SPACK_ENV ]; then exit 1; fi')
 
             script.comment("Initialize spack db.")
