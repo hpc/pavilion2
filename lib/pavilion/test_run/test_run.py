@@ -1192,10 +1192,10 @@ be set by the scheduler plugin as soon as it's known."""
             script.command('spack env deactivate &>/dev/null')
             script.comment('Activate spack environment.')
             # Build installations live in the shared build directory. The
-            # run directory has a build_origin symlink that points to it,
-            # but Spack requires the physical environment directory.
+            # copied build directory has its own Spack environment database.
+            # Activate the builder environment that performed the install.
             spack_env_dir = ('.' if stype == 'build' else
-                             '$(cd build_origin && pwd -P)')
+                             self.builder.path.resolve().as_posix())
             script.command('spack env activate -d {}'.format(spack_env_dir))
             script.command('if [ -z $SPACK_ENV ]; then exit 1; fi')
 
