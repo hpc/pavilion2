@@ -86,7 +86,7 @@ class SpackTests(PavTestCase):
             run_log_str = run_log.read()
 
         self.assertIn('In environment {}'.format(
-            test.builder.path.resolve().as_posix()), run_log_str)
+            test.build_path.as_posix()), run_log_str)
 
         # Ensure spack package can be loaded in the run section.
         self.assertFalse("==> Error: Spec 'time' matches no installed "
