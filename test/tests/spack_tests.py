@@ -49,7 +49,10 @@ class SpackTests(PavTestCase):
         # We should have created a spack.yaml (spack build env) file.
         self.assertTrue(spack_build_env.exists())
         with spack_build_env.open() as spack_env_file:
-            spack_env = SpackEnvConfig().load(spack_env_file)
+            # Spack adds environment-managed keys, such as ``specs``, after
+            # Pavilion creates this file. Read the raw YAML so those keys do
+            # not need to be part of Pavilion's configuration schema.
+            spack_env = SpackEnvConfig.load_raw(spack_env_file)
 
         install_tree = spack_env['spack']['config']['install_tree']
         self.assertEqual(
