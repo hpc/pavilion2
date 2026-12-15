@@ -1195,7 +1195,7 @@ be set by the scheduler plugin as soon as it's known."""
             # run directory has a build_origin symlink that points to it,
             # but Spack requires the physical environment directory.
             spack_env_dir = ('.' if stype == 'build' else
-                             '$(cd ../build_origin && pwd -P)')
+                             '$(cd build_origin && pwd -P)')
             script.command('spack env activate -d {}'.format(spack_env_dir))
             script.command('if [ -z $SPACK_ENV ]; then exit 1; fi')
 
