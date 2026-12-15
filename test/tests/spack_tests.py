@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pavilion import plugins
 from pavilion.unittest import PavTestCase
+from pavilion.test_config.spack import SpackEnvConfig
 
 
 def has_spack_path():
@@ -47,6 +48,15 @@ class SpackTests(PavTestCase):
 
         # We should have created a spack.yaml (spack build env) file.
         self.assertTrue(spack_build_env.exists())
+        with spack_build_env.open() as spack_env_file:
+            spack_env = SpackEnvConfig().load(spack_env_file)
+
+        install_tree = spack_env['spack']['config']['install_tree']
+        self.assertEqual(
+            install_tree['root'],
+            (test.builder.path/'spack_installs').as_posix())
+        self.assertEqual(install_tree['projections']['all'],
+                         '{name}-{version}-{hash}')
 
         build_log_path = test.path/'build.log'
         with build_log_path.open() as build_log:

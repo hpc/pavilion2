@@ -551,8 +551,16 @@ class TestBuilder:
                 'config': {
                     # New spack installs will be built in the specified
                     # build_dir.
-                    'install_tree': str(build_dir/'spack_installs'),
-                    'install_path_scheme': "{name}-{version}-{hash}",
+                    # Spack 1.0 no longer applies the deprecated
+                    # install_path_scheme setting. Use the current nested
+                    # install_tree form so installations remain local to the
+                    # Pavilion build.
+                    'install_tree': {
+                        'root': str(build_dir/'spack_installs'),
+                        'projections': {
+                            'all': '{name}-{version}-{hash}',
+                        },
+                    },
                     'build_jobs': spack_config.get('build_jobs', 6)
                 },
                 'mirrors': spack_config.get('mirrors', {}),
