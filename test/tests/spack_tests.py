@@ -43,7 +43,6 @@ class SpackTests(PavTestCase):
         ]
 
         test = self._quick_test(cfg, 'spack_build')
-        test.run()
         spack_build_env = test.path/'build'/'spack.yaml'
 
         # We should have created a spack.yaml (spack build env) file.
@@ -81,6 +80,8 @@ class SpackTests(PavTestCase):
                          "packages." in build_log_str,
                          msg="Build Log:\n{}".format(build_log_str))
 
+        test.run()
+
         run_log_path = test.path/'run.log'
         with run_log_path.open() as run_log:
             run_log_str = run_log.read()
@@ -93,7 +94,7 @@ class SpackTests(PavTestCase):
                          "packages." in run_log_str,
                          msg="Run Log:\n{}".format(run_log_str))
 
-        # Demonstrates it is using the package installed in it's build dir.
+        # Demonstrates it is using the package installed in its build dir.
         self.assertIn((test.builder.path/'spack_installs').as_posix(),
                       run_log_str,
                       msg="Run Log:\n{}".format(run_log_str))
