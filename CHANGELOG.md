@@ -14,8 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed Spack 1.0 test builds so that run commands load packages from the
-  shared build environment after the build completes.
+- Fixed Spack 1.0 test builds so copied run environments can load packages
+  after their shared build has been removed.
 - Fixed a race condition which caused result loggers to sometimes read tests' result files before
   they had been fully written, resulting in `null` results and missing keys in the result log.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when

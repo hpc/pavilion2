@@ -66,6 +66,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
             try:
                 shutil.rmtree(path.as_posix())
                 path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+                spack_install_path = (builds_dir.parent/'spack_installs' /
+                                      path.name)
+                if spack_install_path.exists():
+                    shutil.rmtree(spack_install_path.as_posix())
             except OSError as err:
                 msgs.append("Could not remove build {}: {}"
                             .format(path, err))

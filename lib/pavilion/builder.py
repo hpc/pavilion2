@@ -101,6 +101,7 @@ class TestBuilder:
             self.name = build_name
 
         self.path = working_dir/'builds'/self.name  # type: Path
+        self.spack_install_path = working_dir/'spack_installs'/self.name
 
         current_status = status.current()
 
@@ -304,6 +305,8 @@ class TestBuilder:
 
         self.name = self.name_build()
         self.path = self._pav_cfg.working_dir/'builds'/self.name  # type: Path
+        self.spack_install_path = \
+            self._pav_cfg.working_dir/'spack_installs'/self.name
         fail_name = 'fail.{}.{}'.format(self.name, time.time())
         self.fail_path = self.path.parent/fail_name
         self.finished_path = self.path.with_suffix(self.FINISHED_SUFFIX)
@@ -549,14 +552,15 @@ class TestBuilder:
         config = {
             'spack': {
                 'config': {
-                    # New spack installs will be built in the specified
-                    # build_dir.
+                    # New Spack installs use a persistent per-build tree.
+                    # The builder directory may be cleaned before a test run
+                    # starts, but the copied run environment must still be
+                    # able to load its packages.
                     # Spack 1.0 no longer applies the deprecated
                     # install_path_scheme setting. Use the current nested
-                    # install_tree form so installations remain local to the
-                    # Pavilion build.
+                    # install_tree form.
                     'install_tree': {
-                        'root': str(build_dir/'spack_installs'),
+                        'root': str(self.spack_install_path),
                         'projections': {
                             'all': '{name}-{version}-{hash}',
                         },
@@ -712,6 +716,9 @@ class TestBuilder:
         """
 
         tracker.update(state=STATES.BUILDING, note="Setting up build directory.")
+
+        if self._spack_config is not None:
+            self.spack_install_path.mkdir(parents=True, exist_ok=True)
 
         umask = os.umask(0)
         os.umask(umask)
@@ -892,7 +899,12 @@ class TestBuilder:
             the list of files to do a regular copy on.
             """
 
-            if src in do_copy:
+            spack_file = src in (
+                (self.path/'spack.yaml').as_posix(),
+                (self.path/'spack.lock').as_posix(),
+            )
+
+            if src in do_copy or spack_file:
                 # Actually copy files that were explicitly asked for.
                 cpy_path = shutil.copy2(src, dst)
                 base_mode = os.stat(cpy_path).st_mode
@@ -908,7 +920,8 @@ class TestBuilder:
             shutil.copytree(self.path.as_posix(),
                             dest.as_posix(),
                             symlinks=True,
-                            copy_function=maybe_symlink_copy)
+                            copy_function=maybe_symlink_copy,
+                            ignore=shutil.ignore_patterns('.spack-env'))
         except OSError as err:
             raise TestBuilderError(
                 "Could not perform the build directory copy".format(err))
