@@ -96,14 +96,22 @@ class CancelCmdTests(PavTestCase):
         unused_install = spack_installs_dir/unused_build.name
         unused_install.mkdir()
 
+        missing_build = builds_dir/'fedcba9876543210'
+        missing_marker = missing_build.with_suffix('.finished')
+        missing_marker.touch()
+        orphan_install = spack_installs_dir/missing_build.name
+        orphan_install.mkdir()
+
         removed, _ = clean.delete_unused_builds(
             self.pav_cfg, builds_dir, tests_dir)
 
-        self.assertEqual(removed, 1)
+        self.assertEqual(removed, 2)
         self.assertTrue(used_install.exists())
         self.assertFalse(unused_build.exists())
         self.assertFalse(unused_build.with_suffix('.finished').exists())
         self.assertFalse(unused_install.exists())
+        self.assertFalse(missing_marker.exists())
+        self.assertFalse(orphan_install.exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

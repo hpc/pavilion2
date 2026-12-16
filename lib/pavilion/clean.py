@@ -86,22 +86,20 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
                 refresh_limiter()
                 build_path = builds_dir/path.name
-                if build_path.exists():
-                    try:
+                try:
+                    if build_path.exists():
                         shutil.rmtree(build_path.as_posix())
-                        try:
-                            build_path.with_suffix(
-                                TestBuilder.FINISHED_SUFFIX).unlink()
-                        except FileNotFoundError:
-                            pass
-                    except OSError as err:
-                        msgs.append("Could not remove build {} associated "
-                                    "with Spack install tree {}: {}"
-                                    .format(build_path, path, err))
-                        continue
-
-                    if verbose:
-                        msgs.append('Removed build {}.'.format(build_path.name))
+                        if verbose:
+                            msgs.append('Removed build {}.'.format(build_path.name))
+                    try:
+                        build_path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+                    except FileNotFoundError:
+                        pass
+                except OSError as err:
+                    msgs.append("Could not remove build {} or its finished marker "
+                                "associated with Spack install tree {}: {}"
+                                .format(build_path, path, err))
+                    continue
 
                 try:
                     shutil.rmtree(path.as_posix())
