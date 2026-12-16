@@ -85,11 +85,14 @@ class SpackTests(PavTestCase):
         # The copied environment and persistent install tree must still load
         # the package.
         shutil.rmtree(test.builder.path, ignore_errors=True)
-        self.assertEqual(test.run(), 0)
+        run_return = test.run()
 
         run_log_path = test.path/'run.log'
         with run_log_path.open() as run_log:
             run_log_str = run_log.read()
+
+        self.assertEqual(run_return, 0,
+                         msg="Run Log:\n{}".format(run_log_str))
 
         # Ensure spack package can be loaded in the run section.
         self.assertFalse("==> Error: Spec 'time' matches no installed "
