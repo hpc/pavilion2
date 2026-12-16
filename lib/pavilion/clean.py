@@ -1,4 +1,5 @@
 """Provides utility functions for deleting Pavilion working_dir files."""
+import os
 import shutil
 from functools import partial
 from pathlib import Path
@@ -66,10 +67,6 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
             try:
                 shutil.rmtree(path.as_posix())
                 path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
-                spack_install_path = (builds_dir.parent/'spack_installs' /
-                                      path.name)
-                if spack_install_path.exists():
-                    shutil.rmtree(spack_install_path.as_posix())
             except OSError as err:
                 msgs.append("Could not remove build {}: {}"
                             .format(path, err))
@@ -77,6 +74,28 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
             count += 1
             if verbose:
                 msgs.append('Removed build {}.'.format(path.name))
+
+        # Spack install trees outlive their corresponding build directories.
+        # Sweep them separately, because a failed build can be moved into a
+        # test run or a completed shared build can be removed before cleanup.
+        spack_installs_dir = builds_dir.parent/'spack_installs'
+        if spack_installs_dir.exists():
+            for path in spack_installs_dir.iterdir():
+                if path.name in used_build_paths or not path.is_dir():
+                    continue
+
+                refresh_limiter()
+                try:
+                    shutil.rmtree(path.as_posix())
+                except OSError as err:
+                    msgs.append("Could not remove Spack install tree {}: {}"
+                                .format(path, err))
+                    continue
+
+                count += 1
+                if verbose:
+                    msgs.append('Removed Spack install tree {}.'
+                                .format(path.name))
 
     return count, msgs
 
@@ -114,15 +133,23 @@ def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:
     used_builds = set()
 
     for path in dir_db.select(pav_cfg, tests_dir).paths:
-        build_origin_symlink = path/'build_origin'
-        build_origin = None
-        if (build_origin_symlink.exists() and
-                build_origin_symlink.is_symlink() and
-                build_origin_symlink.resolve().exists()):
-            build_origin = build_origin_symlink.resolve()
+        # The saved build name is available even if a build failed or the
+        # shared build directory has since been removed.
+        build_name = TestAttributes(path).build_name
+        if build_name is not None:
+            used_builds.add(build_name)
+            continue
 
-        if build_origin is not None:
-            used_builds.add(build_origin.name)
+        # Retain compatibility with older test runs that only record their
+        # builder through a build_origin symlink. Read the link itself so a
+        # broken symlink still protects the associated Spack install tree.
+        build_origin_symlink = path/'build_origin'
+        if build_origin_symlink.is_symlink():
+            try:
+                used_builds.add(Path(os.readlink(
+                    build_origin_symlink.as_posix())).name)
+            except OSError:
+                pass
 
     return used_builds
 

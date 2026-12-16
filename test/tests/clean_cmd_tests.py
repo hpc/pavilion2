@@ -1,6 +1,8 @@
+import json
 import time
 
 from pavilion import arguments
+from pavilion import clean
 from pavilion import commands
 from pavilion import plugins
 from pavilion.unittest import PavTestCase
@@ -69,6 +71,33 @@ class CancelCmdTests(PavTestCase):
         clean_cmd.silence()
 
         self.assertEqual(clean_cmd.run(self.pav_cfg, args), 0)
+
+    def test_clean_unused_spack_installs(self):
+        """Clean orphaned Spack installs without removing those in use."""
+
+        builds_dir = self.working_dir/'builds'
+        spack_installs_dir = self.working_dir/'spack_installs'
+        tests_dir = self.working_dir/'test_runs'
+        builds_dir.mkdir(exist_ok=True)
+
+        # This represents a retained run whose shared build was removed.
+        retained_test_dir = tests_dir/'1'
+        retained_test_dir.mkdir(parents=True)
+        used_install = spack_installs_dir/'used_spack_install'
+        used_install.mkdir(parents=True)
+        (retained_test_dir/'attributes').write_text(
+            json.dumps({'build_name': used_install.name}))
+
+        # This represents an install left by a failed or deleted build.
+        unused_install = spack_installs_dir/'unused_spack_install'
+        unused_install.mkdir()
+
+        removed, _ = clean.delete_unused_builds(
+            self.pav_cfg, builds_dir, tests_dir)
+
+        self.assertEqual(removed, 1)
+        self.assertTrue(used_install.exists())
+        self.assertFalse(unused_install.exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""
