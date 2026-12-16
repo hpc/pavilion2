@@ -32,15 +32,15 @@ class SpackTests(PavTestCase):
         cfg = self._quick_test_cfg()
 
         cfg['build']['spack'] = {
-            'install': 'time',
-            'load': 'time',
+            'install': 'gmake',
+            'load': 'gmake',
         }
         cfg["build"]["timeout"] = 60
         cfg['run']['spack'] = {
-            'load': 'time'
+            'load': 'gmake'
         }
         cfg['run']['cmds'] = [
-            'which time'
+            'which gmake'
         ]
 
         test = self._quick_test(cfg, 'spack_build')
@@ -77,7 +77,7 @@ class SpackTests(PavTestCase):
 
         # Ensure spack package can be loaded in the build section. Will only
         # see the following if the package install was unsuccessful.
-        self.assertFalse("==> Error: Spec 'time' matches no installed "
+        self.assertFalse("==> Error: Spec 'gmake' matches no installed "
                          "packages." in build_log_str,
                          msg="Build Log:\n{}".format(build_log_str))
 
@@ -95,7 +95,7 @@ class SpackTests(PavTestCase):
                          msg="Run Log:\n{}".format(run_log_str))
 
         # Ensure spack package can be loaded in the run section.
-        self.assertFalse("==> Error: Spec 'time' matches no installed "
+        self.assertFalse("==> Error: Spec 'gmake' matches no installed "
                          "packages." in run_log_str,
                          msg="Run Log:\n{}".format(run_log_str))
 
