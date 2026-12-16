@@ -88,8 +88,12 @@ class CancelCmdTests(PavTestCase):
         (retained_test_dir/'attributes').write_text(
             json.dumps({'build_name': used_install.name}))
 
-        # This represents an install left by a failed or deleted build.
-        unused_install = spack_installs_dir/'unused_spack_install'
+        # This is a normal build hash. dir_db skips it because it is not a
+        # test ID, so the Spack install sweep must remove its cached build.
+        unused_build = builds_dir/'0123456789abcdef'
+        unused_build.mkdir()
+        unused_build.with_suffix('.finished').touch()
+        unused_install = spack_installs_dir/unused_build.name
         unused_install.mkdir()
 
         removed, _ = clean.delete_unused_builds(
@@ -97,6 +101,8 @@ class CancelCmdTests(PavTestCase):
 
         self.assertEqual(removed, 1)
         self.assertTrue(used_install.exists())
+        self.assertFalse(unused_build.exists())
+        self.assertFalse(unused_build.with_suffix('.finished').exists())
         self.assertFalse(unused_install.exists())
 
     def test_clean_with_created_flag(self):
