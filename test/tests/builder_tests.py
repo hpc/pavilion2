@@ -270,6 +270,39 @@ class BuilderTests(PavTestCase):
             self.assertTrue(sym.is_symlink(),
                             msg="{} is not a symlink".format(sym))
 
+    def test_copy_build_spack_env(self):
+        """Only omit the top-level Spack state from Spack builds."""
+
+        config = self._quick_test_cfg()
+        config['build']['copy_files'] = ['.spack-env/payload']
+        test = self._quick_test(config, build=False, finalize=False)
+        test.builder.path.mkdir()
+        non_spack_payload = test.builder.path/'.spack-env'/'payload'
+        non_spack_payload.parent.mkdir()
+        non_spack_payload.touch()
+
+        non_spack_dest = test.path/'non_spack_build'
+        test.builder.copy_build(non_spack_dest)
+        copied_payload = non_spack_dest/'.spack-env'/'payload'
+        self.assertTrue(copied_payload.exists())
+        self.assertFalse(copied_payload.is_symlink())
+
+        spack_config = self._quick_test_cfg()
+        spack_config['build']['spack'] = {'install': 'gmake'}
+        spack_test = self._quick_test(spack_config, build=False, finalize=False)
+        spack_test.builder.path.mkdir()
+        top_level_spack_env = spack_test.builder.path/'.spack-env'
+        top_level_spack_env.mkdir()
+        nested_payload = (spack_test.builder.path/'nested'/'.spack-env' /
+                          'payload')
+        nested_payload.parent.mkdir(parents=True)
+        nested_payload.touch()
+
+        spack_dest = spack_test.path/'spack_build'
+        spack_test.builder.copy_build(spack_dest)
+        self.assertFalse((spack_dest/'.spack-env').exists())
+        self.assertTrue((spack_dest/'nested'/'.spack-env'/'payload').exists())
+
     @unittest.skipIf(wget.missing_libs(),
                      "The wget module is missing required libs.")
     def test_src_urls(self):

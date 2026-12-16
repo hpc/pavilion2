@@ -914,6 +914,14 @@ class TestBuilder:
                 src = os.path.realpath(src)
                 return os.symlink(src, dst)
 
+        def ignore_spack_env(src, names):
+            """Ignore the generated Spack state only at the build root."""
+
+            if Path(src) == self.path and '.spack-env' in names:
+                return {'.spack-env'}
+
+            return set()
+
         # Perform a symlink copy of the original build directory into our test
         # directory.
         try:
@@ -921,7 +929,8 @@ class TestBuilder:
                             dest.as_posix(),
                             symlinks=True,
                             copy_function=maybe_symlink_copy,
-                            ignore=shutil.ignore_patterns('.spack-env'))
+                            ignore=(ignore_spack_env if
+                                    self._spack_config is not None else None))
         except OSError as err:
             raise TestBuilderError(
                 "Could not perform the build directory copy".format(err))
