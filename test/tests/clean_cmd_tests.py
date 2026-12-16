@@ -1,6 +1,8 @@
+import json
 import time
 
 from pavilion import arguments
+from pavilion import clean
 from pavilion import commands
 from pavilion import plugins
 from pavilion.unittest import PavTestCase
@@ -69,6 +71,47 @@ class CancelCmdTests(PavTestCase):
         clean_cmd.silence()
 
         self.assertEqual(clean_cmd.run(self.pav_cfg, args), 0)
+
+    def test_clean_unused_spack_installs(self):
+        """Clean orphaned Spack installs without removing those in use."""
+
+        builds_dir = self.working_dir/'builds'
+        spack_installs_dir = self.working_dir/'spack_installs'
+        tests_dir = self.working_dir/'test_runs'
+        builds_dir.mkdir(exist_ok=True)
+
+        # This represents a retained run whose shared build was removed.
+        retained_test_dir = tests_dir/'1'
+        retained_test_dir.mkdir(parents=True)
+        used_install = spack_installs_dir/'used_spack_install'
+        used_install.mkdir(parents=True)
+        (retained_test_dir/'attributes').write_text(
+            json.dumps({'build_name': used_install.name}))
+
+        # This is a normal build hash. dir_db skips it because it is not a
+        # test ID, so the Spack install sweep must remove its cached build.
+        unused_build = builds_dir/'0123456789abcdef'
+        unused_build.mkdir()
+        unused_build.with_suffix('.finished').touch()
+        unused_install = spack_installs_dir/unused_build.name
+        unused_install.mkdir()
+
+        missing_build = builds_dir/'fedcba9876543210'
+        missing_marker = missing_build.with_suffix('.finished')
+        missing_marker.touch()
+        orphan_install = spack_installs_dir/missing_build.name
+        orphan_install.mkdir()
+
+        removed, _ = clean.delete_unused_builds(
+            self.pav_cfg, builds_dir, tests_dir)
+
+        self.assertEqual(removed, 2)
+        self.assertTrue(used_install.exists())
+        self.assertFalse(unused_build.exists())
+        self.assertFalse(unused_build.with_suffix('.finished').exists())
+        self.assertFalse(unused_install.exists())
+        self.assertFalse(missing_marker.exists())
+        self.assertFalse(orphan_install.exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

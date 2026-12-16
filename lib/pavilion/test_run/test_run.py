@@ -1194,7 +1194,10 @@ be set by the scheduler plugin as soon as it's known."""
             script.command('spack env activate -d .')
             script.command('if [ -z $SPACK_ENV ]; then exit 1; fi')
 
-            script.comment("Initialize spack db.")
+            script.comment("Initialize the Spack database.")
+            # Spack 1.0 does not retain the database index when Pavilion
+            # copies the environment. Rebuild it before loading packages.
+            script.command("spack reindex || exit 1")
             script.command("spack find")
 
             if install_packages:

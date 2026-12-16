@@ -8,9 +8,13 @@ class SpackEnvConfig(yc.YamlConfigLoader):
             'spack', elements=[
                 yc.KeyedElem(
                     'config', elements=[
-                        yc.StrElem('install_tree'),
+                        yc.KeyedElem(
+                            'install_tree', elements=[
+                                yc.StrElem('root'),
+                                yc.CategoryElem(
+                                    'projections', sub_elem=yc.StrElem()),
+                            ]),
                         yc.StrElem('build_jobs', default=6),
-                        yc.StrElem('install_path_scheme')
                     ]
                 ),
                 yc.CategoryElem(
