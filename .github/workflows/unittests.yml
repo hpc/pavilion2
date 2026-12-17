@@ -10,6 +10,10 @@ on:
       - develop
       - stable
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   # The debug job is meant for debugging CI related issues.
   debug:
