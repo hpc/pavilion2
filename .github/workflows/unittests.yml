@@ -82,8 +82,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     needs:
         - load-python-versions
-        - style
-        - docs
 
     strategy:
       matrix:
@@ -107,7 +105,7 @@ jobs:
         run: ./test/utils/spack_setup test
 
       - name: Run unit tests
-        run: ./test/run_tests
+        run: ./test/run_tests -j 2 -s doc_tests -s style_tests -s debug_prints
 
       - name: Zip output directory
         if: failure()
@@ -132,8 +130,6 @@ jobs:
     container: python:${{ matrix.python }}
     needs:
       - load-python-versions
-      - style
-      - docs
 
     strategy:
       matrix:
@@ -156,7 +152,7 @@ jobs:
         run: ./test/utils/spack_setup test
 
       - name: Run unit tests
-        run: ./test/run_tests
+        run: ./test/run_tests -j 2 -s doc_tests -s style_tests -s debug_prints
 
       - name: Install zip
         if: failure()

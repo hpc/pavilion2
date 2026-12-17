@@ -66,7 +66,8 @@ base class.
     PAV_ROOT_DIR = Path(__file__).resolve().parents[2]
     PAV_LIB_DIR = PAV_ROOT_DIR / "lib"
     PAV_TEST_DIR = PAV_ROOT_DIR / "test"
-    TEST_OUTPUT_DIR = PAV_TEST_DIR / "output"
+    TEST_OUTPUT_DIR = Path(os.environ.get(
+        'PAV_UNITTEST_OUTPUT_DIR', str(PAV_TEST_DIR / 'output')))
     TEST_DATA_DIR = PAV_TEST_DIR / "data"
     TEST_DATA_PAV_CONFIG_DIR = TEST_DATA_DIR / "pav_config_dir"
     DEFAULT_PAV_CONFIG_PATH = TEST_DATA_PAV_CONFIG_DIR / 'pavilion.yaml.in'

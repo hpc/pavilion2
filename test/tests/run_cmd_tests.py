@@ -1,6 +1,8 @@
 import io
 import os
 import shutil
+import tempfile
+from pathlib import Path
 
 from pavilion import arguments
 from pavilion import commands
@@ -240,11 +242,15 @@ class RunCmdTests(PavTestCase):
     def test_concurrent(self):
         """Check that concurrency works."""
 
+        tmp_dir = Path(tempfile.gettempdir())
+        concurrent_dir = tmp_dir/'pav_concurrent'
+        count_file = tmp_dir/'pav_concurrent.count'
+
         arg_parser = arguments.get_parser()
 
         try:
-            shutil.rmtree('/tmp/pav_concurrent')
-            os.unlink('/tmp/pav_concurrent.count')
+            shutil.rmtree(concurrent_dir)
+            os.unlink(count_file)
         except OSError:
             pass
 
@@ -261,10 +267,10 @@ class RunCmdTests(PavTestCase):
             self.assertEqual(test.result, 'PASS')
 
         # Ensure than more than one test is running simultaniously at some point.
-        with open('/tmp/pav_concurrent.count') as f:
+        with count_file.open() as f:
             lines = f.readlines()
         counts = [int(c) for c in lines if c]
         self.assertGreater(max(counts), 1)
 
-        shutil.rmtree('/tmp/pav_concurrent')
-        os.unlink('/tmp/pav_concurrent.count')
+        shutil.rmtree(concurrent_dir)
+        os.unlink(count_file)

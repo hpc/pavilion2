@@ -41,7 +41,7 @@ class ResolverTests(PavTestCase):
         arg_parser = arguments.get_parser()
         args = arg_parser.parse_args([
             'graph',
-            '-o', '/tmp/foo.png',
+            '-o', str(self.suite_output_dir/'foo.png'),
             '--x', 'id',
             '--y', 'Info.Read'
         ])
@@ -62,7 +62,7 @@ class ResolverTests(PavTestCase):
         # Get multiple values out of results.
         args = arg_parser.parse_args([
             'graph',
-            '-o', '/tmp/foo2.png',
+            '-o', str(self.suite_output_dir/'foo2.png'),
             '--x', 'id',
             '--y', 'Info.*'
         ])
@@ -100,7 +100,7 @@ class ResolverTests(PavTestCase):
         # Get a single value out of multiple keys in results.
         args = arg_parser.parse_args([
             'graph',
-            '-o', '/tmp/foo3.png',
+            '-o', str(self.suite_output_dir/'foo3.png'),
             '--x', 'keys(Info)',
             '--y', 'Info.*.Read'
         ])
@@ -120,7 +120,7 @@ class ResolverTests(PavTestCase):
         # Get multiple values out of multiple keys in results.
         args = arg_parser.parse_args([
             'graph',
-            '-o', '/tmp/foo4.png',
+            '-o', str(self.suite_output_dir/'foo4.png'),
             '--x', 'keys(Info)',
             '--y', 'Info.*.Read',
             '--y', 'Info.*.Write'
@@ -154,7 +154,7 @@ class ResolverTests(PavTestCase):
 
         args = parser.parse_args([
             'graph',
-            '-o', '/tmp/foo.png',
+            '-o', str(self.suite_output_dir/'foo.png'),
             '--x', 'id',
             '--y', 'id',
         ] + [str(test.id) for test in tests])

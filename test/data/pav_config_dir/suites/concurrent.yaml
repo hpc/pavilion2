@@ -6,17 +6,17 @@ main:
   run:
     concurrent: '{{ conc }}'
     cmds:
-      - mkdir -p /tmp/pav_concurrent
-      - fn=/tmp/pav_concurrent/$RANDOM
+      - mkdir -p "${TMPDIR}/pav_concurrent"
+      - fn="${TMPDIR}/pav_concurrent/$RANDOM"
       - touch $fn
       - for i in $(seq 10); do
-      - '  if [[ $(ls -1 /tmp/pav_concurrent | wc -l) > {{ conc }} ]]; then'
-      -       ls /tmp/pav_concurrent
+      - '  if [[ $(ls -1 "${TMPDIR}/pav_concurrent" | wc -l) > {{ conc }} ]]; then'
+      -       ls "${TMPDIR}/pav_concurrent"
       -       echo "Too many files"
       -       rm $fn
       -       exit 1
       -     fi
-      -     ls -1 /tmp/pav_concurrent | wc -l >> /tmp/pav_concurrent.count
+      -     ls -1 "${TMPDIR}/pav_concurrent" | wc -l >> "${TMPDIR}/pav_concurrent.count"
       -     sleep 0.01
       - done
       - rm $fn

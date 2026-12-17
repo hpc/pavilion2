@@ -1,9 +1,16 @@
 #!/usr/bin/env python3
 
 import argparse
+import fnmatch
+import hashlib
+import inspect
+import json
 import os
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
 import unittest
 from collections import defaultdict
 from pathlib import Path
@@ -58,29 +65,6 @@ except OSError:
     FAILURE_FN = Path('/tmp/.pavilion_run_test_failures.txt')
 
 
-def save_failures(failures):
-    """Write a list of failed test names to a temp file that we
-    can use to re-run just those tests."""
-
-
-    test_names = []
-    for failure in failures:
-        failure = failure[0]
-        fail_name = '{}.{}'.format(failure.__class__.__name__,
-                                   failure._testMethodName)
-        test_names.append(fail_name)
-
-    if test_names:
-        pass
-        try:
-            with FAILURE_FN.open('w') as fail_file:
-                for test_name in test_names:
-                    fail_file.write(test_name)
-                    fail_file.write('\n')
-        except OSError:
-            pass
-
-
 def load_failures():
     """Load the list of failures from the failure file."""
 
@@ -98,20 +82,141 @@ def msg(*args, color=output.BLUE, **kwargs):
     output.fprint(sys.stderr, *args, **kwargs)
 
 
+class SelectingLoader(unittest.TestLoader):
+    """Select test methods before constructing their test case instances."""
+
+    def __init__(self, only, skip, shard=0, shards=1):
+        super().__init__()
+        self.only = only
+        self.skip = skip
+        self.shard = shard
+        self.shards = shards
+
+    def loadTestsFromModule(self, module, pattern=None):
+        """Keep a module and its fixtures together in one process."""
+        name = module.__name__.encode('utf8')
+        index = int(hashlib.sha256(name).hexdigest(), 16) % self.shards
+        if index != self.shard:
+            return self.suiteClass()
+        return super().loadTestsFromModule(module, pattern=pattern)
+
+    @staticmethod
+    def matches(test_class, name, patterns):
+        """Apply the runner's case-insensitive test selection rules."""
+        method = name.lower()
+        short = method[5:] if method.startswith('test_') else method
+        cls = test_class.__name__.lower()
+        filename = Path(inspect.getfile(test_class)).stem.lower()
+        names = (method, short, cls, filename,
+                 '{}.{}'.format(cls, method),
+                 '{}.{}'.format(cls, short))
+        return any(fnmatch.fnmatch(n, pattern.lower())
+                   for pattern in patterns for n in names)
+
+    def getTestCaseNames(self, testCaseClass):
+        names = super().getTestCaseNames(testCaseClass)
+        return [name for name in names
+                if (not self.only or self.matches(testCaseClass, name,
+                                                  self.only))
+                and not self.matches(testCaseClass, name, self.skip)]
+
+
+def run_workers(args, only):
+    """Run isolated subprocesses and combine their reports."""
+    output_base = this_file.parent / 'output'
+    output_base.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix='run-', dir=str(output_base)))
+    msg('Test output: {}'.format(run_dir))
+    started = time.monotonic()
+    workers = []
+    try:
+        for index in range(args.jobs):
+            worker_dir = run_dir / 'worker-{}'.format(index)
+            worker_dir.mkdir()
+            tmp_dir = worker_dir / 'tmp'
+            tmp_dir.mkdir()
+            env = os.environ.copy()
+            env['PAV_UNITTEST_OUTPUT_DIR'] = str(worker_dir / 'output')
+            env['TMPDIR'] = str(tmp_dir)
+            env['TMP'] = str(tmp_dir)
+            env['TEMP'] = str(tmp_dir)
+            command = [sys.executable, str(this_file), '--worker', str(index),
+                       '--jobs', str(args.jobs), '--report',
+                       str(worker_dir / 'report.json'), '--durations', '0']
+            for pattern in only:
+                command.extend(['--only', pattern])
+            for pattern in args.skip:
+                command.extend(['--skip', pattern])
+            if args.list:
+                command.append('--list')
+            if args.verbose:
+                command.append('--verbose')
+            if args.quiet:
+                command.append('--quiet')
+            log = (worker_dir / 'runner.log').open('w+')
+            stdout = (worker_dir / 'stdout.log').open('w+')
+            try:
+                process = subprocess.Popen(command, env=env, stdout=stdout,
+                                           stderr=log)
+            except BaseException:
+                log.close()
+                stdout.close()
+                raise
+            workers.append((process, log, stdout, worker_dir))
+
+        failed = []
+        durations = []
+        errors = False
+        complete = True
+        for process, log, stdout, worker_dir in workers:
+            status = process.wait()
+            log.seek(0)
+            sys.stderr.write(log.read())
+            stdout.seek(0)
+            sys.stdout.write(stdout.read())
+            report_path = worker_dir / 'report.json'
+            if not report_path.exists():
+                msg('Worker failed without a report: {}'.format(worker_dir))
+                errors = True
+                complete = False
+                continue
+            with report_path.open() as report_file:
+                report = json.load(report_file)
+            failed.extend(report['failures'])
+            durations.extend(report['durations'])
+            if args.durations > 0 and not args.list:
+                msg('{}: discovery {:.2f}s'.format(
+                    worker_dir.name, report['discovery']))
+            errors = errors or status != 0
+
+        if not args.list:
+            if complete:
+                with tempfile.NamedTemporaryFile(
+                        mode='w', dir=str(FAILURE_FN.parent),
+                        prefix=FAILURE_FN.name + '.',
+                        delete=False) as failure_file:
+                    failure_file.writelines(name + '\n' for name in failed)
+                    failure_path = failure_file.name
+                os.replace(failure_path, str(FAILURE_FN))
+            else:
+                msg('Previous failure list retained; a worker did not report.')
+            if args.durations > 0:
+                msg('Total wall time: {:.2f}s'.format(time.monotonic()-started))
+                msg('Slowest tests (including setup and teardown):')
+                for duration, name in sorted(durations, reverse=True)[
+                        :args.durations]:
+                    msg('  {:.2f}s {}'.format(duration, name))
+        return int(errors)
+    finally:
+        for process, log, stdout, _ in workers:
+            if process.poll() is None:
+                process.terminate()
+                process.wait()
+            log.close()
+            stdout.close()
+
+
 def main():
-
-    from unittest_ex import ColorResult, BetterRunner, TestCaseEx
-    from pavilion.unittest import PavTestCase
-    from pavilion import log_setup
-
-    config = PavTestCase.DEFAULT_PAV_CONFIG_PATH
-
-    if not config.exists():
-        msg("\nERROR")
-        msg("Could not find a config file at '{}'".format(config))
-        msg("To run tests, this file must be created.")
-        msg("It may be blank, or may contain proxy info.")
-        sys.exit(1)
 
     parser = argparse.ArgumentParser(
         usage="This runs all the tests in the tests/ directory. For a python "
@@ -134,12 +239,27 @@ def main():
     parser.add_argument('-q', '--quiet', action='store_true', default=False,
                         help="Silence.")
     parser.add_argument('-C', '--no-clear', action='store_true', default=False,
-                        help="Don't clear the working directory before "
-                             "running.")
+                        help="Compatibility option; run output is preserved.")
+    parser.add_argument('--durations', type=int, default=20, metavar='N',
+                        help="Report the N slowest tests (default: 20; "
+                             "0 disables the report).")
+    parser.add_argument('--fast', action='store_true',
+                        help="Skip the documented slow integration suites.")
+    parser.add_argument('-j', '--jobs', type=int, default=1,
+                        help='Number of isolated test worker processes.')
+    parser.add_argument('--worker', type=int, help=argparse.SUPPRESS)
+    parser.add_argument('--report', help=argparse.SUPPRESS)
     args = parser.parse_args(sys.argv[1:])
+    if args.jobs < 1:
+        parser.error('--jobs must be at least 1')
 
-    if args.skip:
-        TestCaseEx.set_skip(args.skip)
+    if args.fast:
+        args.skip.extend([
+            'doc_tests', 'style_tests', 'debug_prints', 'spack_tests',
+            'timeout_file_tests', 'slurm_tests', 'result_logger_tests',
+            'series_tests', 'series_cmd_tests', 'testset_tests',
+            'build_cmd_tests', 'run_cmd_tests', 'sched_tests',
+        ])
 
     only = args.only
     if args.re_run:
@@ -148,42 +268,101 @@ def main():
             msg("Selected re-run-failures, but there were no previous failures to re-run.")
             return 0
 
-    if only:
-        TestCaseEx.set_only(only)
+    if args.worker is None:
+        return run_workers(args, only)
 
+    from unittest_ex import ColorResult, BetterRunner
+    from pavilion.unittest import PavTestCase
+    from pavilion import log_setup
+
+    config = PavTestCase.DEFAULT_PAV_CONFIG_PATH
+    if not config.exists():
+        msg("Could not find test config at '{}'".format(config))
+        return 1
+
+    start = time.monotonic()
     output_dir = PavTestCase.TEST_OUTPUT_DIR
     if not args.list and not args.no_clear and output_dir.exists():
         msg("Clearing out the output directory from prior unit test runs.")
 
         shutil.rmtree(output_dir.as_posix(), ignore_errors=False)
 
+    cleanup_time = time.monotonic() - start
     log_out = log_setup.setup_loggers(PavTestCase().pav_cfg)
 
     verbosity = 0 if args.quiet else 2
 
-    loader = unittest.TestLoader()
+    loader = SelectingLoader(only, args.skip, args.worker, args.jobs)
 
     msg("Finding all tests.")
     test_pattern = '*_tests.py'
+    discovery_start = time.monotonic()
     suite = loader.discover(tests_dir.as_posix(), pattern=test_pattern)
+    discovery_time = time.monotonic() - discovery_start
 
     if args.list:
         list_tests(suite)
+        with open(args.report, 'w') as report_file:
+            json.dump({'failures': [], 'durations': [],
+                       'discovery': discovery_time}, report_file)
         return 0
     else:
         msg("Starting test runs.")
 
-        runner = BetterRunner(resultclass=ColorResult, verbosity=verbosity)
+        class TimedResult(ColorResult):
+            """Measure wall time including each test's setup and teardown."""
+
+            def __init__(self, *result_args, **result_kwargs):
+                super().__init__(*result_args, **result_kwargs)
+                self.durations = []
+
+            def startTest(self, test):
+                self.started = time.monotonic()
+                super().startTest(test)
+
+            def stopTest(self, test):
+                self.durations.append((time.monotonic() - self.started,
+                                       test.id()))
+                super().stopTest(test)
+
+        runner = BetterRunner(resultclass=TimedResult, verbosity=verbosity)
         result = runner.run(suite)
+
+        if args.durations > 0:
+            msg("Cleanup: {:.2f}s; discovery: {:.2f}s; total: {:.2f}s"
+                .format(cleanup_time, discovery_time,
+                        time.monotonic() - start))
+            msg("Slowest tests (including setup and teardown):")
+            for duration, name in sorted(result.durations, reverse=True)[
+                    :args.durations]:
+                msg("  {:.2f}s {}".format(duration, name))
 
         if args.verbose:
             msg("Log Output")
             msg("--------------------")
             msg(log_out.getvalue())
 
-        save_failures(result.errors + result.failures)
+        failures = []
+        for test, _ in result.errors + result.failures:
+            if hasattr(test, '_testMethodName'):
+                failures.append('{}.{}'.format(test.__class__.__name__,
+                                                test._testMethodName))
+            else:
+                # _ErrorHolder names include the affected class or module.
+                description = str(test)
+                if '(' in description and description.endswith(')'):
+                    target = description.rsplit('(', 1)[1][:-1]
+                    failures.append(target.rsplit('.', 1)[-1])
+                else:
+                    msg('Could not record fixture failure: {}'.format(test))
+        for test in result.unexpectedSuccesses:
+            failures.append('{}.{}'.format(test.__class__.__name__,
+                                           test._testMethodName))
+        with open(args.report, 'w') as report_file:
+            json.dump({'failures': failures, 'durations': result.durations,
+                       'discovery': discovery_time}, report_file)
 
-        return len(result.errors) + len(result.failures)
+        return int(not result.wasSuccessful())
 
 
 PROFILE = False

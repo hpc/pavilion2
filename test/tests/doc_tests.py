@@ -51,34 +51,26 @@ def has_sphinx():
 
 class DocTests(PavTestCase):
 
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-
-        self.docs_built = False
-        self.docs_build_out = None
-        self.docs_build_ret = None
-
-        self.bad_links = None
-        self.external_links = None
-
     def setUp(self):
         """Build the docs only once."""
 
-        if not self.docs_built:
+        cls = type(self)
+        if not getattr(cls, 'docs_built', False):
             out, ret = self.build_docs()
-            self.docs_built = True
-            self.docs_build_out = out
-            self.docs_build_ret = ret
+            cls.docs_built = True
+            cls.docs_build_out = out
+            cls.docs_build_ret = ret
 
     def build_docs(self):
         """Perform a clean build of the test documentation."""
 
-        subprocess.call(['make', 'clean'],
+        build_dir = self.TEST_OUTPUT_DIR / 'docs_build'
+        subprocess.call(['make', 'clean', 'BUILDDIR='+str(build_dir)],
                         cwd=(self.PAV_ROOT_DIR/'docs').as_posix(),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
 
-        cmd = ['make', 'html']
+        cmd = ['make', 'html', 'BUILDDIR='+str(build_dir)]
 
         proc = subprocess.Popen(
             cmd,
@@ -105,10 +97,11 @@ class DocTests(PavTestCase):
         returns: bad_links, external_links
         """
 
-        if self.bad_links is not None:
-            return self.bad_links, self.external_links
+        cls = type(self)
+        if getattr(cls, 'bad_links', None) is not None:
+            return cls.bad_links, cls.external_links
 
-        web_root = self.PAV_ROOT_DIR/'docs'/'_build'
+        web_root = self.TEST_OUTPUT_DIR/'docs_build'
 
         # These will be non-locals in the scope of the html parser.
         seen_hrefs = set()
@@ -195,8 +188,8 @@ class DocTests(PavTestCase):
                 bad_links.append((origin, href))
 
         # Save our results so we only have to do this once.
-        self.bad_links = bad_links
-        self.external_links = external_links
+        cls.bad_links = bad_links
+        cls.external_links = external_links
 
         return bad_links, external_links
 

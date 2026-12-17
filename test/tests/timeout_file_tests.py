@@ -87,8 +87,6 @@ class TimeoutFileTests(PavTestCase):
         ])
         self.assertEqual(run_cmd.run(self.pav_cfg, args), 0)
 
-        time.sleep(35)
-
         correct_statuses = {
             'timeout_run_tests.GoodRun': 'COMPLETE',
             'timeout_run_tests.GoodRun2': 'COMPLETE',
@@ -102,7 +100,14 @@ class TimeoutFileTests(PavTestCase):
             'status'
         ])
 
-        statuses = get_statuses(self.pav_cfg, status_args.tests)
-        for test_status in statuses:
-            self.assertEqual(correct_statuses[test_status['name']],
-                             test_status['state'])
+        deadline = time.monotonic() + 35
+        statuses = {}
+        while time.monotonic() < deadline:
+            statuses = {status['name']: status['state'] for status in
+                        get_statuses(self.pav_cfg, status_args.tests)
+                        if status['name'] in correct_statuses}
+            if statuses == correct_statuses:
+                break
+            time.sleep(0.2)
+
+        self.assertEqual(correct_statuses, statuses)
