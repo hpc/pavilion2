@@ -17,7 +17,7 @@ import signal
 import urllib.parse
 from pathlib import Path
 from typing import Union, Dict, Optional, List, IO
-from contextlib import ExitStack
+from contextlib import contextmanager
 
 import pavilion.config
 import pavilion.errors
@@ -31,6 +31,26 @@ from pavilion.test_config.spack import SpackEnvConfig
 from pavilion.micro import set_default, remove_none
 
 CONFIG_FNAMES = ("suite.yaml", "hosts.yaml", "modes.yaml", "os.yaml")
+
+
+@contextmanager
+def _build_file_lock(path: Path):
+    """Hold and periodically renew the shared build lock."""
+    with Lock(path, lifetime=60) as lock:
+        stop = threading.Event()
+
+        def refresh():
+            while not stop.wait(10):
+                lock.refresh()
+
+        thread = threading.Thread(target=refresh, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
 
 class TestBuilder:
     """Manages a test build and their organization.
@@ -484,16 +504,10 @@ class TestBuilder:
                 note="Waiting on lock for build {}.".format(self.name))
 
             mb_tracker = tracker.tracker
-            locks = [mb_tracker.make_lock_context(self.build_hash)]
-
-            # Only use NFS Lock if building on nodes
-            if self._pav_cfg.get('build', {}).get('on_nodes', 'false').lower() == 'true':
-                locks.append(Lock(self.path.parent / f"{self.name}.lock", lifetime=3))
-
-            # Allows for variable number of locks
-            with ExitStack() as stack:
-                for lock in locks:
-                    stack.enter_context(lock)
+            # Different trackers and Pavilion processes can build the same
+            # hash, whether their builds run locally or on allocated nodes.
+            with mb_tracker.make_lock_context(self.build_hash), \
+                    _build_file_lock(self.path.parent / f"{self.name}.lock"):
 
                 # Make sure the build wasn't created while we waited for
                 # the lock.
