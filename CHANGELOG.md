@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an in-process lock in addition to Pavilion's cross-process file lock.
 - Fixed result parsing on Python 3.14 by loading configured result parser
   plugins in multiprocessing workers.
+- Fixed resolved directory copying on Python 3.14, which reports circular
+  symlinks as self-resolving paths instead of raising an exception.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when
