@@ -7,7 +7,9 @@ import threading
 import time
 import unittest
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 from pavilion import builder, arguments, wget, plugins, commands
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
@@ -64,6 +66,62 @@ class BuilderTests(PavTestCase):
         reused = list(filter(lambda x: x == STATES.BUILD_REUSED, states))
         self.assertEqual(len(reused), num_tests - 1)
         self.assertIn(STATES.BUILD_SUCCESS, states)
+
+    def test_build_locking_across_trackers(self):
+        """Independent trackers must serialize builds with the same hash."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo shared']
+        cfg['build']['on_nodes'] = 'true'
+        first = self._quick_test(cfg, build=False, finalize=False)
+        second = self._quick_test(cfg, build=False, finalize=False)
+        self.assertEqual(first.builder.path, second.builder.path)
+
+        entered = threading.Event()
+        release = threading.Event()
+        second_started = threading.Event()
+        results = []
+        file_lock = builder._build_file_lock
+
+        @contextmanager
+        def observe_lock(path):
+            if threading.current_thread() is second_thread:
+                second_started.set()
+            with file_lock(path):
+                yield
+
+        def do_build(path, cancel_event, test_id, tracker):
+            entered.set()
+            self.assertTrue(release.wait(10))
+            path.mkdir()
+            return True
+
+        def run(test):
+            tracker = MultiBuildTracker().register(test)
+            results.append(test.builder.build(test.id, tracker))
+
+        with mock.patch.object(builder.TestBuilder, '_build',
+                               side_effect=do_build) as build, \
+                mock.patch.object(builder, '_build_file_lock', observe_lock):
+            first_thread = threading.Thread(target=run, args=(first,))
+            second_thread = threading.Thread(target=run, args=(second,))
+            first_thread.start()
+            try:
+                self.assertTrue(entered.wait(10))
+                second_thread.start()
+                self.assertTrue(second_started.wait(10))
+                second_thread.join(0.5)
+                self.assertTrue(second_thread.is_alive())
+                self.assertEqual(build.call_count, 1)
+            finally:
+                release.set()
+                first_thread.join(15)
+                if second_thread.ident is not None:
+                    second_thread.join(15)
+
+            self.assertFalse(first_thread.is_alive())
+            self.assertFalse(second_thread.is_alive())
+            self.assertEqual(results, [True, True])
+            self.assertEqual(build.call_count, 1)
 
     def test_setup_build_dir(self):
         """Make sure we can correctly handle all of the various archive
