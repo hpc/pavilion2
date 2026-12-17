@@ -1,0 +1,3 @@
+[Core]
+Name = site_regex
+Module = site_regex

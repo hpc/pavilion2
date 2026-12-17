@@ -8,6 +8,7 @@ import logging
 import pprint
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 import pavilion.errors
@@ -22,6 +23,7 @@ from pavilion import result
 from pavilion import test_run
 from pavilion import utils
 from pavilion.result import base
+from pavilion.result import worker
 from pavilion.errors import ResultError
 from pavilion.result_parsers import base_classes
 from pavilion.test_run import TestRun
@@ -46,14 +48,18 @@ class ResultParserTests(PavTestCase):
                     "suites/permute_on.yaml",
                     "suites/re_search.yaml",
                     "suites/flatten_results.yaml",
+                    "plugins/result/site_regex.*",
                     "platforms/this.yaml",
                     "hosts/this.yaml")
 
     def test_parse_results_in_thread(self):
         """Parse multiple files using configured plugins from a thread."""
         cfg = self._quick_test_cfg()
-        cfg['result_parse'] = {'regex': {'values': {
-            'regex': r'value (\d+)', 'files': '*.out', 'per_file': 'name'}}}
+        cfg['result_parse'] = {
+            name: {key: {'regex': r'value (\d+)', 'files': '*.out',
+                         'per_file': 'name'}}
+            for name, key in [('regex', 'values'), ('site_regex', 'site_values')]
+        }
         test = self._quick_test(cfg, build=False, finalize=False)
         test.build_path.mkdir()
         (test.build_path / 'one.out').write_text('value 1\n')
@@ -65,7 +71,16 @@ class ResultParserTests(PavTestCase):
             future.result(timeout=10)
         self.assertEqual(results['per_file']['one']['values'], 1)
         self.assertEqual(results['per_file']['two']['values'], 2)
+        self.assertEqual(results['per_file']['one']['site_values'], 1)
+        self.assertEqual(results['per_file']['two']['site_values'], 2)
         self.assertEqual(results[base.RESULT_ERRORS], [])
+
+    def test_worker_initialization_failure(self):
+        """Worker initialization errors reach the caller without a restart loop."""
+        with get_context('spawn').Pool(1) as pool:
+            pending = pool.apply_async(worker.process, ((None, None),))
+            with self.assertRaises(AttributeError):
+                pending.get(timeout=10)
 
     def test_parse_results(self):
         """Check all the different ways in which we handle parsed results."""

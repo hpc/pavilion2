@@ -6,6 +6,7 @@ import pprint
 import re
 import traceback
 from io import StringIO
+from multiprocessing import get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
@@ -13,6 +14,7 @@ from pavilion.config import PavConfig
 from pavilion.result_parsers import ResultParser, get_plugin
 from pavilion.utils import IndentedLog
 from .base import RESULT_ERRORS
+from . import worker
 from ..errors import ResultError
 from .options import (PER_FILES, ACTIONS, MATCH_CHOICES, per_first,
                       ACTION_TRUE, ACTION_FALSE, MATCH_ALL, MATCH_UNIQ)
@@ -96,7 +98,6 @@ configured for that test.
 :param base_log: The logging callable from 'result.get_result_logger'.
 """
 
-    _ = pav_cfg
     base_log("Starting result parsing.")
 
     log = IndentedLog()
@@ -168,10 +169,15 @@ configured for that test.
     file_tuples = [ProcessFileArgs((file, parse_tuples))
                    for file, parse_tuples in file_key_sets.items()]
 
-    # Result gathering can run in a thread. Forking there can deadlock, and
-    # freshly spawned workers do not inherit the configured plugin registry.
-    log("Processing results in a single process.")
-    mapped_results = map(process_file, file_tuples)
+    max_cpus = min(len(file_tuples), pav_cfg['max_cpu'])
+    if max_cpus > 1:
+        log("Processing results with {} processes.".format(max_cpus))
+        with get_context('spawn').Pool(max_cpus) as pool:
+            mapped_results = pool.map(worker.process,
+                                      [(pav_cfg, args) for args in file_tuples])
+    else:
+        log("Processing results in a single process.")
+        mapped_results = map(process_file, file_tuples)
 
     # Organize the results by key and file.
     filed_results = defaultdict(lambda: {})
