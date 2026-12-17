@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 
 import argparse
+import fnmatch
+import inspect
 import os
 import shutil
 import sys
+import time
 import unittest
 from collections import defaultdict
 from pathlib import Path
@@ -98,9 +101,38 @@ def msg(*args, color=output.BLUE, **kwargs):
     output.fprint(sys.stderr, *args, **kwargs)
 
 
+class SelectingLoader(unittest.TestLoader):
+    """Select test methods before constructing their test case instances."""
+
+    def __init__(self, only, skip):
+        super().__init__()
+        self.only = only
+        self.skip = skip
+
+    @staticmethod
+    def matches(test_class, name, patterns):
+        """Apply the runner's case-insensitive test selection rules."""
+        method = name.lower()
+        short = method[5:] if method.startswith('test_') else method
+        cls = test_class.__name__.lower()
+        filename = Path(inspect.getfile(test_class)).stem.lower()
+        names = (method, short, cls, filename,
+                 '{}.{}'.format(cls, method),
+                 '{}.{}'.format(cls, short))
+        return any(fnmatch.fnmatch(n, pattern.lower())
+                   for pattern in patterns for n in names)
+
+    def getTestCaseNames(self, testCaseClass):
+        names = super().getTestCaseNames(testCaseClass)
+        return [name for name in names
+                if (not self.only or self.matches(testCaseClass, name,
+                                                  self.only))
+                and not self.matches(testCaseClass, name, self.skip)]
+
+
 def main():
 
-    from unittest_ex import ColorResult, BetterRunner, TestCaseEx
+    from unittest_ex import ColorResult, BetterRunner
     from pavilion.unittest import PavTestCase
     from pavilion import log_setup
 
@@ -136,10 +168,20 @@ def main():
     parser.add_argument('-C', '--no-clear', action='store_true', default=False,
                         help="Don't clear the working directory before "
                              "running.")
+    parser.add_argument('--durations', type=int, default=20, metavar='N',
+                        help="Report the N slowest tests (default: 20; "
+                             "0 disables the report).")
+    parser.add_argument('--fast', action='store_true',
+                        help="Skip the documented slow integration suites.")
     args = parser.parse_args(sys.argv[1:])
 
-    if args.skip:
-        TestCaseEx.set_skip(args.skip)
+    if args.fast:
+        args.skip.extend([
+            'doc_tests', 'style_tests', 'debug_prints', 'spack_tests',
+            'timeout_file_tests', 'slurm_tests', 'result_logger_tests',
+            'series_tests', 'series_cmd_tests', 'testset_tests',
+            'build_cmd_tests', 'run_cmd_tests', 'sched_tests',
+        ])
 
     only = args.only
     if args.re_run:
@@ -148,24 +190,25 @@ def main():
             msg("Selected re-run-failures, but there were no previous failures to re-run.")
             return 0
 
-    if only:
-        TestCaseEx.set_only(only)
-
+    start = time.monotonic()
     output_dir = PavTestCase.TEST_OUTPUT_DIR
     if not args.list and not args.no_clear and output_dir.exists():
         msg("Clearing out the output directory from prior unit test runs.")
 
         shutil.rmtree(output_dir.as_posix(), ignore_errors=False)
 
+    cleanup_time = time.monotonic() - start
     log_out = log_setup.setup_loggers(PavTestCase().pav_cfg)
 
     verbosity = 0 if args.quiet else 2
 
-    loader = unittest.TestLoader()
+    loader = SelectingLoader(only, args.skip)
 
     msg("Finding all tests.")
     test_pattern = '*_tests.py'
+    discovery_start = time.monotonic()
     suite = loader.discover(tests_dir.as_posix(), pattern=test_pattern)
+    discovery_time = time.monotonic() - discovery_start
 
     if args.list:
         list_tests(suite)
@@ -173,8 +216,33 @@ def main():
     else:
         msg("Starting test runs.")
 
-        runner = BetterRunner(resultclass=ColorResult, verbosity=verbosity)
+        class TimedResult(ColorResult):
+            """Measure wall time including each test's setup and teardown."""
+
+            def __init__(self, *result_args, **result_kwargs):
+                super().__init__(*result_args, **result_kwargs)
+                self.durations = []
+
+            def startTest(self, test):
+                self.started = time.monotonic()
+                super().startTest(test)
+
+            def stopTest(self, test):
+                self.durations.append((time.monotonic() - self.started,
+                                       test.id()))
+                super().stopTest(test)
+
+        runner = BetterRunner(resultclass=TimedResult, verbosity=verbosity)
         result = runner.run(suite)
+
+        if args.durations > 0:
+            msg("Cleanup: {:.2f}s; discovery: {:.2f}s; total: {:.2f}s"
+                .format(cleanup_time, discovery_time,
+                        time.monotonic() - start))
+            msg("Slowest tests (including setup and teardown):")
+            for duration, name in sorted(result.durations, reverse=True)[
+                    :args.durations]:
+                msg("  {:.2f}s {}".format(duration, name))
 
         if args.verbose:
             msg("Log Output")
