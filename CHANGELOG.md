@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they had been fully written, resulting in `null` results and missing keys in the result log.
 - Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
   to run after extracting source archives.
+- Fixed concurrent series ID counter testing on Python 3.14, whose default
+  multiprocessing start method requires pickleable worker functions.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when
