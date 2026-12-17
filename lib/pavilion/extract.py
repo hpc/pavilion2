@@ -4,6 +4,7 @@ import lzma
 import os
 import pathlib
 import shutil
+import sys
 import tarfile
 import zipfile
 from typing import Union
@@ -71,6 +72,16 @@ class FixedTarFile(tarfile.TarFile):
     def __init__(self, *args, umask=None, **kwargs):
         super().__init__(*args, **kwargs)
         self._umask =  umask
+        if sys.version_info >= (3, 14):
+            self.extraction_filter = self._data_filter
+
+    @staticmethod
+    def _data_filter(member, path):
+        """Keep data-filter safety checks and retain directory permissions."""
+        filtered = tarfile.data_filter(member, path)
+        if filtered is not None and filtered.isdir() and member.mode is not None:
+            filtered = filtered.replace(mode=member.mode & 0o777)
+        return filtered
 
     def chown(self, tarinfo, targetpath, numeric_owner: bool) -> None:
         """Never chown files, even if we're root."""

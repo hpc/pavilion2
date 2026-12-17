@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   they had been fully written, resulting in `null` results and missing keys in the result log.
 - Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
   to run after extracting source archives.
+- Preserved restrictive directory permissions when extracting build archives
+  on Python 3.14 while retaining the tar data filter's safety checks.
 - Fixed concurrent series ID counter testing on Python 3.14, whose default
   multiprocessing start method requires pickleable worker functions.
 - Fixed file logging on Python 3.14, whose handler implementation requires
