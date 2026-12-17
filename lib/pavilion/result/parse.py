@@ -6,7 +6,7 @@ import pprint
 import re
 import traceback
 from io import StringIO
-from multiprocessing import Pool
+from multiprocessing import Pool, get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
@@ -75,12 +75,13 @@ ProcessFileArgs = NewType('ProcessFileArgs', Tuple[Path, Path, List[KeySet]])
 BUILD_DIR = "build"
 
 
-def _initialize_worker_plugins(pav_cfg: PavConfig) -> None:
-    """Load configured plugins in a result parsing worker process."""
+def _pool(processes: int) -> Pool:
+    """Return a pool that preserves the parent's plugin registry."""
 
-    from pavilion import plugins
-
-    plugins.initialize_plugins(pav_cfg)
+    try:
+        return get_context("fork").Pool(processes=processes)
+    except (ValueError, OSError):
+        return Pool(processes=processes)
 
 
 def parse_results(
@@ -181,8 +182,7 @@ configured for that test.
     # Don't fork if there's only one file to muck with.
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        with Pool(max_cpus, initializer=_initialize_worker_plugins,
-                  initargs=(pav_cfg,)) as pool:
+        with _pool(max_cpus) as pool:
             mapped_results = pool.map(process_file, file_tuples)
     else:
         log("Processing results in a single process.")

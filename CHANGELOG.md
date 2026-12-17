@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   multiprocessing start method requires pickleable worker functions.
 - Fixed file logging on Python 3.14, whose handler implementation requires
   an in-process lock in addition to Pavilion's cross-process file lock.
-- Fixed result parsing on Python 3.14 by loading configured result parser
+- Fixed result parsing on Python 3.14 by preserving configured result parser
   plugins in multiprocessing workers.
 - Fixed resolved directory copying on Python 3.14, which reports circular
   symlinks as self-resolving paths instead of raising an exception.
