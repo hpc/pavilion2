@@ -64,12 +64,13 @@ class DocTests(PavTestCase):
     def build_docs(self):
         """Perform a clean build of the test documentation."""
 
-        subprocess.call(['make', 'clean'],
+        build_dir = self.TEST_OUTPUT_DIR / 'docs_build'
+        subprocess.call(['make', 'clean', 'BUILDDIR='+str(build_dir)],
                         cwd=(self.PAV_ROOT_DIR/'docs').as_posix(),
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL)
 
-        cmd = ['make', 'html']
+        cmd = ['make', 'html', 'BUILDDIR='+str(build_dir)]
 
         proc = subprocess.Popen(
             cmd,
@@ -100,7 +101,7 @@ class DocTests(PavTestCase):
         if getattr(cls, 'bad_links', None) is not None:
             return cls.bad_links, cls.external_links
 
-        web_root = self.PAV_ROOT_DIR/'docs'/'_build'
+        web_root = self.TEST_OUTPUT_DIR/'docs_build'
 
         # These will be non-locals in the scope of the html parser.
         seen_hrefs = set()

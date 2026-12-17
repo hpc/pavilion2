@@ -2,6 +2,7 @@
 
 import os
 import runpy
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -52,3 +53,22 @@ class RunnerTests(unittest.TestCase):
         self.assertEqual(build.call_count, 1)
         self.assertEqual(second.docs_build_out, 'output')
         self.assertEqual(second.docs_build_ret, 0)
+
+    def test_modules_are_assigned_once(self):
+        """Each module and all its tests belong to exactly one worker."""
+        with mock.patch.dict(os.environ):
+            runner = runpy.run_path(str(Path(__file__).parents[1]/'run_tests'))
+
+        class SampleTests(unittest.TestCase):
+            def test_first(self):
+                pass
+
+            def test_second(self):
+                pass
+
+        module = types.ModuleType('example_module')
+        module.SampleTests = SampleTests
+        counts = [runner['SelectingLoader']([], [], index, 4)
+                  .loadTestsFromModule(module).countTestCases()
+                  for index in range(4)]
+        self.assertEqual(sorted(counts), [0, 0, 0, 2])

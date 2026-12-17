@@ -18,12 +18,21 @@ before submitting changes. Use `-o 'SuiteName.test_name'` to select an
 individual test and `-s pattern` to exclude tests. `--fast` and `-s` take
 precedence over `-o`.
 
-The runner reports cleanup time, discovery time, total time, and the 20
-slowest tests, including their setup and teardown. Use `--durations N` to
-change the number reported, or `--durations 0` to disable the report. Class
-setup and teardown are included in total time but not individual test times.
-Do not run multiple instances in the same checkout: they share output and
-other files. `-C` preserves existing output and can affect test isolation.
+Use `./test/run_tests -j 4` to run test modules in four independent processes.
+Each module stays in one worker, preserving class and module fixtures. Each
+invocation creates a new directory under `test/output` and gives every worker
+its own Pavilion configuration, working directory, temporary directory, and
+documentation build. The path is printed at startup and retained for debugging;
+remove old run directories when no longer needed. Worker output is printed
+when that worker finishes and is also saved in its run directory. `-C` remains
+accepted for compatibility: output is always preserved in a new directory.
+
+The runner reports total wall time and the 20 slowest tests, including their
+setup and teardown. Use `--durations N` to change the number reported, or
+`--durations 0` to disable the report. Class setup and teardown are included
+in total time but not individual test times. `--re-run` uses the failures from
+the most recently completed invocation; concurrently finishing runs may replace
+that shared record.
 
 ### Configuration
 Some tests requires some knowledge about your environment. You'll want to create a 

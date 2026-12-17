@@ -105,7 +105,7 @@ jobs:
         run: ./test/utils/spack_setup test
 
       - name: Run unit tests
-        run: ./test/run_tests -s doc_tests -s style_tests -s debug_prints
+        run: ./test/run_tests -j 2 -s doc_tests -s style_tests -s debug_prints
 
       - name: Zip output directory
         if: failure()
@@ -152,7 +152,7 @@ jobs:
         run: ./test/utils/spack_setup test
 
       - name: Run unit tests
-        run: ./test/run_tests -s doc_tests -s style_tests -s debug_prints
+        run: ./test/run_tests -j 2 -s doc_tests -s style_tests -s debug_prints
 
       - name: Install zip
         if: failure()
