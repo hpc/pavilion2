@@ -6,7 +6,7 @@ import pprint
 import re
 import traceback
 from io import StringIO
-from multiprocessing import Pool
+from multiprocessing import get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
@@ -14,6 +14,7 @@ from pavilion.config import PavConfig
 from pavilion.result_parsers import ResultParser, get_plugin
 from pavilion.utils import IndentedLog
 from .base import RESULT_ERRORS
+from . import worker
 from ..errors import ResultError
 from .options import (PER_FILES, ACTIONS, MATCH_CHOICES, per_first,
                       ACTION_TRUE, ACTION_FALSE, MATCH_ALL, MATCH_UNIQ)
@@ -73,6 +74,7 @@ class KeySet:
 ProcessFileArgs = NewType('ProcessFileArgs', Tuple[Path, Path, List[KeySet]])
 
 BUILD_DIR = "build"
+
 
 def parse_results(
                 pav_cfg: PavConfig,
@@ -167,13 +169,12 @@ configured for that test.
     file_tuples = [ProcessFileArgs((file, parse_tuples))
                    for file, parse_tuples in file_key_sets.items()]
 
-    # Start result parsing from each file in a separate thread.
-    max_cpus = min(len(file_key_sets), pav_cfg['max_cpu'])
-    # Don't fork if there's only one file to muck with.
+    max_cpus = min(len(file_tuples), pav_cfg['max_cpu'])
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        with Pool(max_cpus) as pool:
-            mapped_results = pool.map(process_file, file_tuples)
+        with get_context('spawn').Pool(max_cpus) as pool:
+            mapped_results = pool.map(worker.process,
+                                      [(pav_cfg, args) for args in file_tuples])
     else:
         log("Processing results in a single process.")
         mapped_results = map(process_file, file_tuples)

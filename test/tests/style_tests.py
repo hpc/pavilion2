@@ -1,7 +1,7 @@
-import distutils.spawn
 import os
 import re
 import io
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -9,9 +9,9 @@ from collections import defaultdict
 
 from pavilion.unittest import PavTestCase
 
-_PYLINT_PATH = distutils.spawn.find_executable('pylint')
+_PYLINT_PATH = shutil.which('pylint')
 if _PYLINT_PATH is None:
-    _PYLINT_PATH = distutils.spawn.find_executable('pylint3')
+    _PYLINT_PATH = shutil.which('pylint3')
 
 _MIN_PYLINT_VERSION = (2, 5, 0)
 

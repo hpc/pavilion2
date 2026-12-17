@@ -10,6 +10,10 @@ on:
       - develop
       - stable
 
+permissions:
+  contents: read
+  actions: read
+
 jobs:
   # The debug job is meant for debugging CI related issues.
   debug:
@@ -233,4 +237,48 @@ jobs:
       uses: actions/upload-artifact@v4
       with:
         name: test_output_3.12
+        path: test/test_output.zip
+  unittests-3_14:
+    runs-on: ubuntu-latest
+    needs:
+        - style
+        - docs
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Set up Python 3.14
+      uses: actions/setup-python@v6
+      with:
+        python-version: "3.14"
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+        pip install -r test/requirements.txt
+        pip install -r docs/requirements.txt
+
+    - name: Set up Spack
+      run: ./test/utils/spack_setup test
+
+    - name: run_tests
+      run: ./test/run_tests
+
+    - name: zip_output_dir
+      if: failure()
+      run: |
+        # If we don't zip this ourselves, it will run infinitely due to
+        # symlink loops.
+        cd test
+        ./utils/make_symlinks_relative output
+        zip -yr test_output.zip output
+
+    - name: logs
+      if: failure()
+      uses: actions/upload-artifact@v4
+      with:
+        name: test_output_3.14
         path: test/test_output.zip

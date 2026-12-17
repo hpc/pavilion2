@@ -265,8 +265,14 @@ def copytree_resolved(
     if src.is_symlink():
         try:
             resolved = src.resolve()
-        except RuntimeError:
+        except (OSError, RuntimeError):
             # There is a circular symlink
+            return
+
+        # Python 3.14 may resolve a circular symlink to itself instead of
+        # raising an exception. Resolve only the parent so the final component
+        # remains the link rather than following it again.
+        if resolved == src.parent.resolve() / src.name:
             return
 
         if resolved in symlinks:
@@ -281,7 +287,7 @@ def copytree_resolved(
             target_in_tree = True
 
             try:
-                rel_target = resolved.relative_to(src_root)
+                rel_target = resolved.relative_to(src_root.resolve())
             except ValueError:
                 target_in_tree = False
 
