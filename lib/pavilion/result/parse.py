@@ -74,6 +74,15 @@ ProcessFileArgs = NewType('ProcessFileArgs', Tuple[Path, Path, List[KeySet]])
 
 BUILD_DIR = "build"
 
+
+def _initialize_worker_plugins(pav_cfg: PavConfig) -> None:
+    """Load configured plugins in a result parsing worker process."""
+
+    from pavilion import plugins
+
+    plugins.initialize_plugins(pav_cfg)
+
+
 def parse_results(
                 pav_cfg: PavConfig,
                 test: "TestRun",
@@ -172,7 +181,8 @@ configured for that test.
     # Don't fork if there's only one file to muck with.
     if max_cpus > 1:
         log("Processing results with {} processes.".format(max_cpus))
-        with Pool(max_cpus) as pool:
+        with Pool(max_cpus, initializer=_initialize_worker_plugins,
+                  initargs=(pav_cfg,)) as pool:
             mapped_results = pool.map(process_file, file_tuples)
     else:
         log("Processing results in a single process.")
