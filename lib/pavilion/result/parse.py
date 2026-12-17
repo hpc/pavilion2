@@ -6,7 +6,6 @@ import pprint
 import re
 import traceback
 from io import StringIO
-from multiprocessing import Pool, get_context
 from pathlib import Path
 from typing import List, Union, Dict, Any, TextIO, Pattern, Tuple, NewType
 
@@ -75,15 +74,6 @@ ProcessFileArgs = NewType('ProcessFileArgs', Tuple[Path, Path, List[KeySet]])
 BUILD_DIR = "build"
 
 
-def _pool(processes: int) -> Pool:
-    """Return a pool that preserves the parent's plugin registry."""
-
-    try:
-        return get_context("fork").Pool(processes=processes)
-    except (ValueError, OSError):
-        return Pool(processes=processes)
-
-
 def parse_results(
                 pav_cfg: PavConfig,
                 test: "TestRun",
@@ -106,6 +96,7 @@ configured for that test.
 :param base_log: The logging callable from 'result.get_result_logger'.
 """
 
+    _ = pav_cfg
     base_log("Starting result parsing.")
 
     log = IndentedLog()
@@ -177,16 +168,10 @@ configured for that test.
     file_tuples = [ProcessFileArgs((file, parse_tuples))
                    for file, parse_tuples in file_key_sets.items()]
 
-    # Start result parsing from each file in a separate thread.
-    max_cpus = min(len(file_key_sets), pav_cfg['max_cpu'])
-    # Don't fork if there's only one file to muck with.
-    if max_cpus > 1:
-        log("Processing results with {} processes.".format(max_cpus))
-        with _pool(max_cpus) as pool:
-            mapped_results = pool.map(process_file, file_tuples)
-    else:
-        log("Processing results in a single process.")
-        mapped_results = map(process_file, file_tuples)
+    # Result gathering can run in a thread. Forking there can deadlock, and
+    # freshly spawned workers do not inherit the configured plugin registry.
+    log("Processing results in a single process.")
+    mapped_results = map(process_file, file_tuples)
 
     # Organize the results by key and file.
     filed_results = defaultdict(lambda: {})

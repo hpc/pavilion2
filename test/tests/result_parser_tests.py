@@ -7,6 +7,7 @@ import json
 import logging
 import pprint
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pavilion.errors
@@ -47,6 +48,24 @@ class ResultParserTests(PavTestCase):
                     "suites/flatten_results.yaml",
                     "platforms/this.yaml",
                     "hosts/this.yaml")
+
+    def test_parse_results_in_thread(self):
+        """Parse multiple files using configured plugins from a thread."""
+        cfg = self._quick_test_cfg()
+        cfg['result_parse'] = {'regex': {'values': {
+            'regex': r'value (\d+)', 'files': '*.out', 'per_file': 'name'}}}
+        test = self._quick_test(cfg, build=False, finalize=False)
+        test.build_path.mkdir()
+        (test.build_path / 'one.out').write_text('value 1\n')
+        (test.build_path / 'two.out').write_text('value 2\n')
+        results = {base.RESULT_ERRORS: [], 'per_file': {}}
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(result.parse_results, self.pav_cfg, test,
+                                     results, utils.IndentedLog())
+            future.result(timeout=10)
+        self.assertEqual(results['per_file']['one']['values'], 1)
+        self.assertEqual(results['per_file']['two']['values'], 2)
+        self.assertEqual(results[base.RESULT_ERRORS], [])
 
     def test_parse_results(self):
         """Check all the different ways in which we handle parsed results."""
