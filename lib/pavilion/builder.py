@@ -17,13 +17,12 @@ import signal
 import urllib.parse
 from pathlib import Path
 from typing import Union, Dict, Optional, List, IO
-from contextlib import ExitStack
 
 import pavilion.config
 import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
-from flufl.lock import Lock
+from pavilion.build_store import BuildStore
 from pavilion.errors import TestBuilderError, TestConfigError
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
@@ -53,7 +52,7 @@ class TestBuilder:
     BUILD_HASH_BYTES = 8
 
     DEPRECATED = ".pav_deprecated_build"
-    FINISHED_SUFFIX = '.finished'
+    FINISHED_SUFFIX = BuildStore.FINISHED_SUFFIX
 
     LOG_NAME = "pav_build_log"
 
@@ -111,7 +110,8 @@ class TestBuilder:
         self.log_path = self.path/self.LOG_NAME
         fail_name = 'fail.{}.{}'.format(self.name, time.time())
         self.fail_path = self.path.parent/fail_name
-        self.finished_path = self.path.with_suffix(self.FINISHED_SUFFIX)
+        self.store = BuildStore(self.path)
+        self.finished_path = self.store.finished_path
 
         if self._timeout_file is not None:
             self._timeout_file = self.path/self._timeout_file
@@ -306,7 +306,8 @@ class TestBuilder:
         self.path = self._pav_cfg.working_dir/'builds'/self.name  # type: Path
         fail_name = 'fail.{}.{}'.format(self.name, time.time())
         self.fail_path = self.path.parent/fail_name
-        self.finished_path = self.path.with_suffix(self.FINISHED_SUFFIX)
+        self.store = BuildStore(self.path)
+        self.finished_path = self.store.finished_path
 
     def deprecate(self):
         """Deprecate this build, so that it will be rebuilt if any other
@@ -469,61 +470,36 @@ class TestBuilder:
         :return: True if these steps completed successfully.
         """
 
-        if not self.finished_path.exists():
-            # Make sure another test doesn't try to do the build at
-            # the same time.
-            # Note cleanup of failed builds HAS to occur under this lock to
-            # avoid a race condition, even though it would be way simpler to
-            # do it in .build()
+        tracker.update(
+            state=STATES.BUILD_WAIT,
+            note="Waiting on lock for build {}.".format(self.name))
 
-            tracker.update(
-                state=STATES.BUILD_WAIT,
-                note="Waiting on lock for build {}.".format(self.name))
-
-            mb_tracker = tracker.tracker
-            locks = [mb_tracker.make_lock_context(self.build_hash)]
-
-            # Only use NFS Lock if building on nodes
-            if self._pav_cfg.get('build', {}).get('on_nodes', 'false').lower() == 'true':
-                locks.append(Lock(self.path.parent / f"{self.name}.lock", lifetime=3))
-
-            # Allows for variable number of locks
-            with ExitStack() as stack:
-                for lock in locks:
-                    stack.enter_context(lock)
-
-                # Make sure the build wasn't created while we waited for
-                # the lock.
-                if not self.finished_path.exists():
-                    tracker.update(
-                        state=STATES.BUILDING,
-                        note="Starting build {}.".format(self.name))
-
-                    # If the build directory exists, we're assuming there was
-                    # an incomplete build at this point.
-                    if self.path.exists():
-                        if not self._remove_existing_path(tracker):
-                            return False
-
-                    if not self._build(self.path, cancel_event, test_id, tracker):
-                        self._name_failed_path(cancel_event, tracker)
+        with tracker.tracker.make_lock_context(self.build_hash), \
+                self.store.lock():
+            if not self.store.is_finished():
+                # A marker without its directory must not survive an
+                # interrupted attempt to rebuild the directory.
+                self.store.clear_marker()
+                tracker.update(state=STATES.BUILDING,
+                               note="Starting build {}.".format(self.name))
+                if self.path.exists():
+                    if not self._remove_existing_path(tracker):
                         return False
 
-                    try:
-                        self.finished_path.touch()
-                    except OSError:
-                        tracker.warn("Could not touch '<build>.finished' file.")
+                if not self._build(self.path, cancel_event, test_id, tracker):
+                    self._name_failed_path(cancel_event, tracker)
+                    return False
 
-                else:
-                    tracker.update(
-                        state=STATES.BUILD_REUSED,
-                        note="Build {s.name} created while waiting for build "
-                            "lock.".format(s=self))
-
-        else:
-            tracker.update(
-                note=("Build {s.name} is being reused.".format(s=self)),
-                state=STATES.BUILD_REUSED)
+                try:
+                    self.store.publish()
+                except OSError as err:
+                    tracker.error("Could not mark build as finished: {}"
+                                  .format(err))
+                    return False
+            else:
+                tracker.update(
+                    note="Build {} is being reused.".format(self.name),
+                    state=STATES.BUILD_REUSED)
 
         return True
 

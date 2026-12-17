@@ -1,16 +1,12 @@
 """Provides utility functions for deleting Pavilion working_dir files."""
-import shutil
-from functools import partial
+import os
 from pathlib import Path
 from typing import List, Tuple
 
 from pavilion import dir_db
 from pavilion import groups
-from pavilion.builder import TestBuilder
+from pavilion.build_store import BuildStore
 from pavilion.test_run import TestAttributes
-from pavilion.timing import RateLimiter
-
-from flufl.lock import Lock
 
 
 def delete_tests(pav_cfg, id_dir: Path, filter_func, verbose: bool = False):
@@ -50,25 +46,21 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     :param verbose: Bool to determine if verbose output or not.
     """
 
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-
-    filter_builds = partial(_filter_unused_builds, used_build_paths)
-
     count = 0
-
-    lock_path = builds_dir.with_suffix('.lock')
     msgs = []
-    with Lock(lock_path, lifetime=3) as lock:
-        refresh_limiter = RateLimiter(lock.refresh, cooldown=0.3)
-
-        for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
-            refresh_limiter()
+    for path in builds_dir.iterdir():
+        if not path.is_dir() or not BuildStore.valid_name(path.name):
+            continue
+        store = BuildStore(path)
+        with store.lock():
+            if not path.is_dir():
+                continue
+            if path.name in _get_used_build_paths(pav_cfg, tests_dir):
+                continue
             try:
-                shutil.rmtree(path.as_posix())
-                path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+                store.remove()
             except OSError as err:
-                msgs.append("Could not remove build {}: {}"
-                            .format(path, err))
+                msgs.append("Could not remove build {}: {}".format(path, err))
                 continue
             count += 1
             if verbose:
@@ -98,11 +90,6 @@ def clean_groups(pav_cfg) -> Tuple[int, List[str]]:
     return deleted, msgs
 
 
-def _filter_unused_builds(used_build_paths: List[Path], build_path: Path) -> bool:
-    """Return whether a build is not used."""
-    return build_path.name not in used_build_paths
-
-
 def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:
     """Generate a set of all build paths currently used by one or more test
     runs."""
@@ -110,15 +97,15 @@ def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:
     used_builds = set()
 
     for path in dir_db.select(pav_cfg, tests_dir).paths:
-        build_origin_symlink = path/'build_origin'
-        build_origin = None
-        if (build_origin_symlink.exists() and
-                build_origin_symlink.is_symlink() and
-                build_origin_symlink.resolve().exists()):
-            build_origin = build_origin_symlink.resolve()
-
-        if build_origin is not None:
-            used_builds.add(build_origin.name)
+        build_name = TestAttributes(path).build_name
+        if build_name is not None:
+            used_builds.add(build_name)
+        link = path/'build_origin'
+        if link.is_symlink():
+            try:
+                used_builds.add(Path(os.readlink(str(link))).name)
+            except FileNotFoundError:
+                pass
 
     return used_builds
 
@@ -127,8 +114,8 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
                                  verbose: bool = False):
     """
     Delete any lingering build related files that don't get handled in
-    delete_builds. Mainly used to remove .lock and .log files that are
-    associated with build hash dirs that do not exist.
+    delete_builds. Remove unused temporary build logs. Lock files are managed
+    by the locking library and must not be removed here.
 
     :param pav_cfg: The pavilion config.
     :param build_dir:  Path to the pavilion builds directory.
@@ -136,21 +123,20 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
     :param verbose: Print output
     """
 
-    # Avoid anything that matches build hash in this list
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-
     msgs = []
     for path in build_dir.iterdir():
-        # Not responsible for deleting build hash directories.
-        if path.is_dir():
+        # Lock files are managed by flufl.lock; unlinking one could break an
+        # active build's exclusion. Only clean up temporary build logs.
+        if not path.name.endswith('.log') or path.is_dir():
             continue
-        # Don't remove anything associated with a used build hash.
-        if path.stem in used_build_paths:
-            continue
-
-        # Only remove .lock and .log files.
-        if path.name.endswith(".lock") or path.name.endswith(".log"):
-            path.unlink()
+        store = BuildStore(path.with_suffix(''))
+        with store.lock():
+            if store.path.name in _get_used_build_paths(pav_cfg, tests_dir):
+                continue
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
             if verbose:
                 msgs.append("Removed lingering build file {}."
                             .format(path.name))
