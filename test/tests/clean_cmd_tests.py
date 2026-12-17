@@ -1,5 +1,7 @@
 import json
+import os
 import time
+from unittest.mock import patch
 
 from pavilion import arguments
 from pavilion import clean
@@ -112,6 +114,65 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(unused_install.exists())
         self.assertFalse(missing_marker.exists())
         self.assertFalse(orphan_install.exists())
+
+    def test_clean_inaccessible_test(self):
+        """Report an unreadable run, remove others, and retain builds."""
+        tests_dir = self.working_dir/'test_runs'
+        tests_dir.mkdir(exist_ok=True)
+        blocked = tests_dir/'90001'
+        removable = tests_dir/'90002'
+        blocked.mkdir()
+        removable.mkdir()
+        (removable/'attributes').write_text('{}')
+        builds_dir = self.working_dir/'builds'
+        builds_dir.mkdir(exist_ok=True)
+        build = builds_dir/'90003'
+        build.mkdir()
+        build.with_suffix('.finished').touch()
+
+        args = arguments.get_parser().parse_args(['clean', '--all'])
+        cmd = commands.get_command('clean')
+        cmd.silence()
+        blocked.chmod(0)
+        try:
+            if os.access(blocked, os.X_OK):
+                self.skipTest('Directory permissions are not enforced')
+            self.assertEqual(cmd.run(self.pav_cfg, args), 0)
+        finally:
+            blocked.chmod(0o700)
+
+        self.assertTrue(blocked.exists())
+        self.assertFalse(removable.exists())
+        self.assertTrue(build.exists())
+        self.assertIn('test_runs/90001', cmd.errfile.getvalue())
+        self.assertIn('keeping builds', cmd.errfile.getvalue())
+
+    def test_clean_remove_permission_error(self):
+        """Report removal errors without stopping subsequent removals."""
+        tests_dir = self.working_dir/'test_runs'
+        tests_dir.mkdir(exist_ok=True)
+        blocked = tests_dir/'90011'
+        removable = tests_dir/'90012'
+        for path in (blocked, removable):
+            path.mkdir()
+            (path/'attributes').write_text('{}')
+
+        original = clean.shutil.rmtree
+
+        def remove(path, *args, **kwargs):
+            if str(path) == str(blocked):
+                raise PermissionError(13, 'Permission denied', str(path))
+            return original(path, *args, **kwargs)
+
+        args = arguments.get_parser().parse_args(['clean', '--all'])
+        cmd = commands.get_command('clean')
+        cmd.silence()
+        with patch.object(clean.shutil, 'rmtree', side_effect=remove):
+            self.assertEqual(cmd.run(self.pav_cfg, args), 0)
+
+        self.assertTrue(blocked.exists())
+        self.assertFalse(removable.exists())
+        self.assertIn('test_runs/90011', cmd.errfile.getvalue())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""
