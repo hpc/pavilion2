@@ -328,7 +328,11 @@ class TestRun(TestAttributes):
         script = self.make_script(script, 'run')
         script.write(self.run_tmpl_path)
 
-        self.save_attributes()
+        if self.builder is None:
+            self.save_attributes()
+        else:
+            with self.builder.store.lock():
+                self.save_attributes()
         self.status.set(STATES.CREATED, "Test directory setup complete.")
 
         self.saved = True

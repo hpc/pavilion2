@@ -8,6 +8,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 from pavilion import builder, arguments, wget, plugins, commands
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
@@ -64,6 +65,46 @@ class BuilderTests(PavTestCase):
         reused = list(filter(lambda x: x == STATES.BUILD_REUSED, states))
         self.assertEqual(len(reused), num_tests - 1)
         self.assertIn(STATES.BUILD_SUCCESS, states)
+
+    def test_independent_trackers_share_build(self):
+        """Independent trackers serialize creation and reuse of one build."""
+        config = self._quick_test_cfg()
+        config['build']['cmds'] = ['echo shared']
+        first = self._quick_test(config, build=False, finalize=False)
+        second = self._quick_test(config, build=False, finalize=False)
+        self.assertEqual(first.builder.path, second.builder.path)
+        entered = threading.Event()
+        release = threading.Event()
+        results = []
+
+        def perform_build(path, cancel_event, test_id, tracker):
+            entered.set()
+            if not release.wait(10):
+                return False
+            path.mkdir()
+            return True
+
+        def run(test):
+            tracker = MultiBuildTracker().register(test)
+            results.append(test.builder.build(test.id, tracker))
+
+        with mock.patch.object(builder.TestBuilder, '_build',
+                               side_effect=perform_build) as build:
+            threads = [threading.Thread(target=run, args=(test,))
+                       for test in (first, second)]
+            threads[0].start()
+            try:
+                self.assertTrue(entered.wait(10))
+                threads[1].start()
+                threads[1].join(0.3)
+                self.assertTrue(threads[1].is_alive())
+            finally:
+                release.set()
+                for thread in threads:
+                    if thread.ident is not None:
+                        thread.join(15)
+            self.assertEqual(results, [True, True])
+            self.assertEqual(build.call_count, 1)
 
     def test_setup_build_dir(self):
         """Make sure we can correctly handle all of the various archive

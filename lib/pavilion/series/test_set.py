@@ -407,7 +407,8 @@ class TestSet:
 
                 test.builder.rename_build()
                 test.build_name = test.builder.name
-                test.save_attributes()
+                with test.builder.store.lock():
+                    test.save_attributes()
 
         build_names = set([test.builder.name for test in local_builds])
         if self.ignore_errors:
