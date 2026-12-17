@@ -2,7 +2,7 @@
 
 import importlib
 
-_initialized = False
+_INITIALIZED = False
 
 
 def process(args):
@@ -11,9 +11,9 @@ def process(args):
     Initialization happens inside the task so errors propagate through the
     pool instead of repeatedly restarting failed initializer processes.
     """
-    global _initialized  # pylint: disable=global-statement
+    global _INITIALIZED  # pylint: disable=global-statement
     pav_cfg, file_args = args
-    if not _initialized:
+    if not _INITIALIZED:
         importlib.import_module('pavilion.plugins').initialize_plugins(pav_cfg)
-        _initialized = True
+        _INITIALIZED = True
     return importlib.import_module('pavilion.result.parse').process_file(file_args)
