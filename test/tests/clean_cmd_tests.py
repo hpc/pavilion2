@@ -1,10 +1,14 @@
 import json
+import shutil
+import threading
 import time
+from unittest import mock
 
 from pavilion import arguments
 from pavilion import clean
 from pavilion import commands
 from pavilion import plugins
+from pavilion.builder import _build_file_lock
 from pavilion.unittest import PavTestCase
 
 
@@ -112,6 +116,85 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(unused_install.exists())
         self.assertFalse(missing_marker.exists())
         self.assertFalse(orphan_install.exists())
+
+    def test_clean_skips_build_started_after_scan(self):
+        """A stale scan must not let cleanup remove an active build's files."""
+        builds = self.working_dir/'builds'
+        tests = self.working_dir/'test_runs'
+        installs = self.working_dir/'spack_installs'
+        builds.mkdir(exist_ok=True)
+        tests.mkdir(exist_ok=True)
+        name = 'aa23456789abcdef'
+        build = builds/name
+        build.mkdir()
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        marker = build.with_suffix('.finished')
+        marker.touch()
+        self.addCleanup(marker.unlink, missing_ok=True)
+        log = build.with_suffix('.log')
+        log.touch()
+        self.addCleanup(log.unlink, missing_ok=True)
+        install = installs/name
+        install.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
+        lock_path = build.with_suffix('.lock')
+        acquired = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with _build_file_lock(lock_path):
+                acquired.set()
+                release.wait(15)
+
+        thread = threading.Thread(target=hold_lock)
+        scan = clean._get_used_build_paths
+
+        def scan_then_start(*args):
+            result = scan(*args)
+            if thread.ident is None:
+                thread.start()
+                self.assertTrue(acquired.wait(10))
+            return result
+
+        try:
+            with mock.patch.object(clean, '_get_used_build_paths',
+                                   side_effect=scan_then_start):
+                clean.delete_lingering_build_files(self.pav_cfg, builds, tests)
+                clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            for path in (build, marker, log, install, lock_path):
+                self.assertTrue(path.exists(), str(path))
+        finally:
+            release.set()
+            if thread.ident is not None:
+                thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertFalse(lock_path.exists())
+
+    def test_clean_rechecks_used_build_after_scan(self):
+        """A newly saved run protects its build after the initial scan."""
+        builds = self.working_dir/'builds'
+        tests = self.working_dir/'test_runs'
+        installs = self.working_dir/'spack_installs'
+        builds.mkdir(exist_ok=True)
+        tests.mkdir(exist_ok=True)
+        name = 'bbdcba9876543210'
+        build = builds/name
+        build.mkdir()
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        log = build.with_suffix('.log')
+        log.touch()
+        self.addCleanup(log.unlink, missing_ok=True)
+        install = installs/name
+        install.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
+
+        with mock.patch.object(clean, '_get_used_build_paths',
+                               side_effect=[set(), {name}, set(), {name}]):
+            clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            clean.delete_lingering_build_files(self.pav_cfg, builds, tests)
+        self.assertTrue(build.exists())
+        self.assertTrue(install.exists())
+        self.assertTrue(log.exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevented cleanup from removing build locks and from deleting artifacts while
+  their builder holds the shared lock, including builds started after the
+  cleanup scan.
 - Prevented an expired build lock from being broken while its owner may still
   be building, including when lock renewal fails. If an owner has stopped and
   left an expired lock behind, an administrator must verify that it is no

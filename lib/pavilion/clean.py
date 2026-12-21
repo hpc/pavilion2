@@ -7,7 +7,8 @@ from typing import List, Tuple
 
 from pavilion import dir_db
 from pavilion import groups
-from pavilion.builder import TestBuilder
+from pavilion.builder import TestBuilder, _build_file_lock
+from pavilion.errors import LockfileError
 from pavilion.test_run import TestAttributes
 from pavilion.timing import RateLimiter
 
@@ -65,8 +66,13 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
         for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
             refresh_limiter()
             try:
-                shutil.rmtree(path.as_posix())
-                path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+                with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                    if path.name in _get_used_build_paths(pav_cfg, tests_dir):
+                        continue
+                    shutil.rmtree(path.as_posix())
+                    path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+            except (TimeoutError, LockfileError):
+                continue
             except OSError as err:
                 msgs.append("Could not remove build {}: {}"
                             .format(path, err))
@@ -87,25 +93,26 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                 refresh_limiter()
                 build_path = builds_dir/path.name
                 try:
-                    if build_path.exists():
-                        shutil.rmtree(build_path.as_posix())
-                        if verbose:
-                            msgs.append('Removed build {}.'.format(build_path.name))
-                    try:
-                        build_path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
-                    except FileNotFoundError:
-                        pass
-                except OSError as err:
-                    msgs.append("Could not remove build {} or its finished marker "
-                                "associated with Spack install tree {}: {}"
-                                .format(build_path, path, err))
+                    with _build_file_lock(build_path.with_suffix('.lock'),
+                                          timeout=0):
+                        if path.name in _get_used_build_paths(pav_cfg, tests_dir):
+                            continue
+                        if build_path.exists():
+                            shutil.rmtree(build_path.as_posix())
+                            if verbose:
+                                msgs.append('Removed build {}.'
+                                            .format(build_path.name))
+                        try:
+                            build_path.with_suffix(
+                                TestBuilder.FINISHED_SUFFIX).unlink()
+                        except FileNotFoundError:
+                            pass
+                        shutil.rmtree(path.as_posix())
+                except (TimeoutError, LockfileError):
                     continue
-
-                try:
-                    shutil.rmtree(path.as_posix())
                 except OSError as err:
-                    msgs.append("Could not remove Spack install tree {}: {}"
-                                .format(path, err))
+                    msgs.append("Could not remove build or Spack install "
+                                "tree {}: {}".format(path, err))
                     continue
 
                 count += 1
@@ -174,7 +181,7 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
                                  verbose: bool = False):
     """
     Delete any lingering build related files that don't get handled in
-    delete_builds. Mainly used to remove .lock and .log files that are
+    delete_builds. Mainly used to remove .log files that are
     associated with build hash dirs that do not exist.
 
     :param pav_cfg: The pavilion config.
@@ -195,11 +202,19 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
         if path.stem in used_build_paths:
             continue
 
-        # Only remove .lock and .log files.
-        if path.name.endswith(".lock") or path.name.endswith(".log"):
-            path.unlink()
-            if verbose:
-                msgs.append("Removed lingering build file {}."
-                            .format(path.name))
+        # Lock files must only be removed by their owner. A snapshot of test
+        # runs cannot establish that a lock is unused.
+        if not path.name.endswith('.log'):
+            continue
+        try:
+            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                if path.stem in _get_used_build_paths(pav_cfg, tests_dir):
+                    continue
+                path.unlink()
+                if verbose:
+                    msgs.append("Removed lingering build file {}."
+                                .format(path.name))
+        except (TimeoutError, LockfileError, FileNotFoundError):
+            continue
 
     return msgs

@@ -52,9 +52,9 @@ class _BuildLock(Lock):
 
 
 @contextmanager
-def _build_file_lock(path: Path):
+def _build_file_lock(path: Path, timeout: Optional[int] = None):
     """Hold and periodically renew the shared build lock."""
-    with _BuildLock(path, lifetime=60) as lock:
+    with _BuildLock(path, lifetime=60, default_timeout=timeout) as lock:
         stop = threading.Event()
 
         def refresh():
