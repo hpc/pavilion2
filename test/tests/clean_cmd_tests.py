@@ -1,7 +1,10 @@
 import json
 import shutil
+import tempfile
 import threading
 import time
+import uuid
+from pathlib import Path
 from unittest import mock
 
 from pavilion import arguments
@@ -264,6 +267,125 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse((installs/stale_name).exists())
         self.assertFalse((refs/reused_name).exists())
         self.assertFalse((installs/reused_name).exists())
+
+    def test_cleanup_deletes_staged_spack_after_unlock(self):
+        """A slow Spack deletion must not block a new test for that hash."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        old_test = self._quick_test(cfg, build=False, finalize=False)
+        build = old_test.builder.path
+        build.mkdir()
+        old_test.builder.finished_path.touch()
+        install = self.working_dir/'spack_installs'/old_test.builder.name
+        install.mkdir(parents=True)
+        (install/'old').touch()
+        shutil.rmtree(old_test.path)
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        self.addCleanup(_unlink_if_present, old_test.builder.finished_path)
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
+
+        deleting = threading.Event()
+        release = threading.Event()
+        errors = []
+        remove_tree = shutil.rmtree
+
+        def slow_remove(path, *args, **kwargs):
+            if (Path(path).parent == install.parent and
+                    Path(path).name.startswith(clean._STAGING_PREFIX)):
+                deleting.set()
+                if not release.wait(10):
+                    raise AssertionError('Staged deletion was not released')
+            return remove_tree(path, *args, **kwargs)
+
+        def run_cleanup():
+            try:
+                clean.delete_unused_builds(
+                    self.pav_cfg, build.parent, self.working_dir/'test_runs')
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=run_cleanup)
+        with mock.patch.object(clean.shutil, 'rmtree', side_effect=slow_remove):
+            thread.start()
+            try:
+                self.assertTrue(deleting.wait(10))
+                self.assertFalse(build.exists())
+                self.assertFalse(install.exists())
+                new_test = self._quick_test(cfg, build=False, finalize=False)
+                self.assertEqual(new_test.builder.name, old_test.builder.name)
+                install.mkdir()
+                (install/'new').touch()
+            finally:
+                release.set()
+                thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertTrue((install/'new').exists())
+
+    def test_cleanup_recovers_abandoned_staged_artifacts(self):
+        """Do not sweep a staging operation that still holds its locks."""
+        builds = self.working_dir/'builds'
+        tests = self.working_dir/'test_runs'
+        spack = self.working_dir/'spack_installs'
+        builds.mkdir(exist_ok=True)
+        tests.mkdir(exist_ok=True)
+        staged = spack/(clean._STAGING_PREFIX + 'a' * 16 + '--' +
+                        uuid.uuid4().hex)
+        staged.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, staged, ignore_errors=True)
+        build_path = builds/('a' * 16)
+        with _build_file_lock(builder._build_reference_lock_path(build_path)):
+            clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            self.assertTrue(staged.exists())
+        clean.delete_unused_builds(self.pav_cfg, builds, tests)
+        self.assertFalse(staged.exists())
+
+    def test_cleanup_staging_rolls_back_safely(self):
+        """A failed staging step cannot leave a misleading finished marker."""
+        for fail_rollback in (False, True):
+            with self.subTest(fail_rollback=fail_rollback), \
+                    tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                builds = root/'builds'
+                builds.mkdir()
+                build = builds/'abcd'
+                build.mkdir()
+                marker = build.with_suffix('.finished')
+                marker.touch()
+                spack = root/'spack_installs'/'abcd'
+                spack.mkdir(parents=True)
+                rename = Path.rename
+
+                def fail_rename(path, dest):
+                    if path == spack:
+                        raise PermissionError('staging failed')
+                    if fail_rollback and dest == build:
+                        raise PermissionError('rollback failed')
+                    return rename(path, dest)
+
+                with mock.patch.object(Path, 'rename', autospec=True,
+                                       side_effect=fail_rename):
+                    with self.assertRaises(OSError):
+                        clean._stage_build_artifacts(build, spack)
+                self.assertTrue(spack.exists())
+                self.assertEqual(build.exists(), not fail_rollback)
+                self.assertEqual(marker.exists(), not fail_rollback)
+
+    def test_cleanup_staging_needs_no_new_directory(self):
+        """Staging still works when creating directories is unavailable."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            build = root/'abcd'
+            build.mkdir()
+            marker = build.with_suffix('.finished')
+            marker.touch()
+            with mock.patch.object(Path, 'mkdir',
+                                   side_effect=OSError('out of inodes')):
+                staged = clean._stage_build_artifacts(build)
+            self.assertEqual(len(staged), 2)
+            self.assertFalse(build.exists())
+            self.assertFalse(marker.exists())
+            self.assertTrue(all(path.exists() for path in staged))
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

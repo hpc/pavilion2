@@ -1,6 +1,7 @@
 """Provides utility functions for deleting Pavilion working_dir files."""
 import os
 import shutil
+import uuid
 from functools import partial
 from pathlib import Path
 from typing import List, Tuple
@@ -13,6 +14,90 @@ from pavilion.builder import (TestBuilder, _build_file_lock,
                               _build_reference_lock_path)
 from pavilion.errors import LockfileError, TestRunError
 from pavilion.test_run import TestAttributes
+
+_STAGING_PREFIX = '.pav-clean-'
+
+
+def _stage_build_artifacts(build_path: Path, spack_path: Path = None):
+    """Move unused artifacts aside while their build locks are held."""
+    marker = build_path.with_suffix(TestBuilder.FINISHED_SUFFIX)
+    paths = [marker, build_path]
+    if spack_path is not None:
+        paths.append(spack_path)
+    staged = []
+    try:
+        for path in paths:
+            dest = path.parent/(_STAGING_PREFIX + build_path.name + '--' +
+                                uuid.uuid4().hex)
+            try:
+                path.rename(dest)
+            except FileNotFoundError:
+                continue
+            staged.append((path, dest))
+    except OSError as err:
+        build_restore_failed = False
+        rollback_errors = []
+        for original, dest in reversed(staged):
+            if original == marker and build_restore_failed:
+                continue
+            try:
+                dest.rename(original)
+            except OSError as rollback_err:
+                rollback_errors.append(str(rollback_err))
+                if original == build_path:
+                    build_restore_failed = True
+        if rollback_errors:
+            raise OSError("{}; rollback failed: {}"
+                          .format(err, '; '.join(rollback_errors))) from err
+        raise
+    return [dest for _, dest in staged]
+
+
+def _remove_staged(paths, msgs):
+    """Remove staged artifacts without holding build or reference locks."""
+    for path in paths:
+        try:
+            if path.is_dir() and not path.is_symlink():
+                shutil.rmtree(path.as_posix())
+            else:
+                path.unlink()
+        except FileNotFoundError:
+            # Another cleanup may have removed the same staged artifact.
+            continue
+        except OSError as err:
+            msgs.append("Could not remove staged build artifact {}: {}"
+                        .format(path, err))
+
+
+def _remove_abandoned_staged(parent: Path, builds_dir: Path, msgs):
+    """Remove artifacts left staged by an interrupted cleanup."""
+    try:
+        paths = list(parent.iterdir())
+    except FileNotFoundError:
+        return
+    for path in paths:
+        if not path.name.startswith(_STAGING_PREFIX):
+            continue
+        name, separator, token = path.name[len(_STAGING_PREFIX):].rpartition('--')
+        if not separator or len(token) != 32 or not name:
+            continue
+        if any(char not in '0123456789abcdef' for char in token):
+            continue
+        build_path = builds_dir/name
+        try:
+            # A cleaner still staging or rolling back holds these locks.
+            with _build_file_lock(_build_reference_lock_path(build_path),
+                                  timeout=0), \
+                    _build_file_lock(build_path.with_suffix('.lock'),
+                                     timeout=0):
+                pass
+        except (TimeoutError, LockfileError, FileNotFoundError):
+            continue
+        except (OSError, LockError) as err:
+            msgs.append("Could not check staged build artifact {}: {}"
+                        .format(path, err))
+            continue
+        _remove_staged([path], msgs)
 
 
 def delete_tests(pav_cfg, id_dir: Path, filter_func, verbose: bool = False):
@@ -54,6 +139,9 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
     count = 0
     msgs = []
+    spack_installs_dir = builds_dir.parent/'spack_installs'
+    _remove_abandoned_staged(builds_dir, builds_dir, msgs)
+    _remove_abandoned_staged(spack_installs_dir, builds_dir, msgs)
     used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
     filter_builds = partial(_filter_unused_builds, used_build_paths)
 
@@ -61,16 +149,18 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
         try:
             with _build_file_lock(_build_reference_lock_path(path), timeout=0), \
                     _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                if not path.is_dir():
+                    continue
                 if _has_live_build_references(builds_dir, path.name, tests_dir):
                     continue
-                shutil.rmtree(path.as_posix())
-                path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+                staged = _stage_build_artifacts(path)
         except (TimeoutError, LockfileError):
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not remove build {}: {}"
                         .format(path, err))
             continue
+        _remove_staged(staged, msgs)
         count += 1
         if verbose:
             msgs.append('Removed build {}.'.format(path.name))
@@ -78,10 +168,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     # Spack install trees outlive their corresponding build directories.
     # Sweep them separately, because a failed build can be moved into a
     # test run or a completed shared build can be removed before cleanup.
-    spack_installs_dir = builds_dir.parent/'spack_installs'
     if spack_installs_dir.exists():
         for path in spack_installs_dir.iterdir():
-            if path.name in used_build_paths or not path.is_dir():
+            if (path.name.startswith(_STAGING_PREFIX) or path.name in used_build_paths
+                    or not path.is_dir()):
                 continue
 
             build_path = builds_dir/path.name
@@ -90,19 +180,12 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                                       timeout=0), \
                         _build_file_lock(build_path.with_suffix('.lock'),
                                          timeout=0):
+                    if not path.is_dir():
+                        continue
                     if _has_live_build_references(builds_dir, path.name, tests_dir):
                         continue
-                    if build_path.exists():
-                        shutil.rmtree(build_path.as_posix())
-                        if verbose:
-                            msgs.append('Removed build {}.'
-                                        .format(build_path.name))
-                    try:
-                        build_path.with_suffix(
-                            TestBuilder.FINISHED_SUFFIX).unlink()
-                    except FileNotFoundError:
-                        pass
-                    shutil.rmtree(path.as_posix())
+                    had_build = build_path.exists()
+                    staged = _stage_build_artifacts(build_path, path)
             except (TimeoutError, LockfileError):
                 continue
             except (OSError, LockError) as err:
@@ -110,8 +193,11 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                             "tree {}: {}".format(path, err))
                 continue
 
+            _remove_staged(staged, msgs)
             count += 1
             if verbose:
+                if had_build:
+                    msgs.append('Removed build {}.'.format(build_path.name))
                 msgs.append('Removed Spack install tree {}.'
                             .format(path.name))
 

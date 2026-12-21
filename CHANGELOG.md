@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Fail builds when the finished marker cannot be written or an unfinished
+  build cannot be removed, and honor cancellation while waiting for locks.
+- Release build and reference locks before deleting staged cleanup artifacts,
+  allowing new tests to proceed during large Spack deletions.
 - Allowed build references to be published while the same build is running,
   pruned references belonging to reused test IDs, and handled rebuild
   reference errors according to the test set's error policy.

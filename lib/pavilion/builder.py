@@ -18,7 +18,7 @@ import signal
 import urllib.parse
 from pathlib import Path
 from typing import Union, Dict, Optional, List, IO, Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 import pavilion.config
 import pavilion.errors
@@ -76,6 +76,32 @@ def _build_file_lock(path: Path, timeout: Optional[int] = None):
         finally:
             stop.set()
             thread.join()
+
+
+@contextmanager
+def _build_locks(tracker, build_hash: str, path: Path,
+                 cancel_event: Optional[threading.Event]):
+    """Acquire the local and filesystem locks, checking for cancellation."""
+    with ExitStack() as stack:
+        if cancel_event is None:
+            stack.enter_context(tracker.make_lock_context(build_hash))
+            stack.enter_context(_build_file_lock(path))
+            yield True
+            return
+
+        for make_lock in (
+                lambda: tracker.make_lock_context(build_hash, timeout=0.2),
+                lambda: _build_file_lock(path, timeout=1)):
+            while not cancel_event.is_set():
+                try:
+                    stack.enter_context(make_lock())
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                yield False
+                return
+        yield not cancel_event.is_set()
 
 
 class TestBuilder:
@@ -526,21 +552,41 @@ class TestBuilder:
             note="Waiting on lock for build {}.".format(self.name))
         mb_tracker = tracker.tracker
         try:
-            with mb_tracker.make_lock_context(self.build_hash), \
-                    _build_file_lock(self.path.parent / f"{self.name}.lock"):
+            with _build_locks(mb_tracker, self.build_hash,
+                              self.path.parent / f"{self.name}.lock",
+                              cancel_event) as acquired:
+                if not acquired:
+                    tracker.update(state=STATES.ABORTED,
+                                   note="Build canceled while waiting for lock.")
+                    return False
                 if not self.finished_path.exists():
                     tracker.update(
                         state=STATES.BUILDING,
                         note="Starting build {}.".format(self.name))
                     if self.path.exists() and not self._remove_existing_path(tracker):
+                        if cancel_event is not None:
+                            cancel_event.set()
                         return False
                     if not self._build(self.path, cancel_event, test_id, tracker):
                         self._name_failed_path(cancel_event, tracker)
                         return False
                     try:
                         self.finished_path.touch()
-                    except OSError:
-                        tracker.warn("Could not touch '<build>.finished' file.")
+                    except OSError as err:
+                        tracker.error("Could not mark build finished: {}"
+                                      .format(err))
+                        if cancel_event is not None:
+                            cancel_event.set()
+                        try:
+                            self.finished_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as unlink_err:
+                            tracker.error("Could not remove finished marker: {}"
+                                          .format(unlink_err))
+                            return False
+                        self._name_failed_path(cancel_event, tracker)
+                        return False
                 else:
                     tracker.update(
                         state=STATES.BUILD_REUSED,

@@ -99,10 +99,10 @@ class BuilderTests(PavTestCase):
         file_lock = builder._build_file_lock
 
         @contextmanager
-        def observe_lock(path):
+        def observe_lock(path, timeout=None):
             if threading.current_thread() is second_thread:
                 second_started.set()
-            with file_lock(path):
+            with file_lock(path, timeout=timeout):
                 yield
 
         def do_build(path, cancel_event, test_id, tracker):
@@ -248,7 +248,7 @@ class BuilderTests(PavTestCase):
                 test_set.ready_to_build = [test]
 
                 @contextmanager
-                def failed_lock(path):
+                def failed_lock(path, timeout=None):
                     if not during_release:
                         raise PermissionError('cannot create lock')
                     yield
@@ -267,6 +267,139 @@ class BuilderTests(PavTestCase):
                     test_set.build()
                 self.assertNotIn(test, test_set.ready_to_start)
                 self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+
+    def test_unfinished_build_removal_error_is_not_scheduled(self):
+        """An unremovable unfinished build fails the test set's build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        test.builder.path.mkdir()
+        self.addCleanup(shutil.rmtree, test.builder.path, ignore_errors=True)
+        test_set = TestSet(self.pav_cfg, 'removal_failure', [],
+                           ignore_errors=True)
+        test_set.ready_to_build = [test]
+        with mock.patch.object(builder.shutil, 'rmtree',
+                               side_effect=PermissionError('denied')):
+            test_set.build()
+        self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+        self.assertTrue(test.complete)
+        self.assertNotIn(test, test_set.ready_to_start)
+
+    def test_finished_marker_failure_does_not_publish_build(self):
+        """A failed completion marker must not expose a reusable build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        cancel = threading.Event()
+        touch = Path.touch
+
+        def fail_marker(path, *args, **kwargs):
+            if path == test.builder.finished_path:
+                raise OSError('marker write failed')
+            return touch(path, *args, **kwargs)
+
+        def build(path, cancel_event, test_id, tracker):
+            path.mkdir()
+            (path/'payload').write_text('build output')
+            return True
+
+        with mock.patch.object(Path, 'touch', autospec=True,
+                               side_effect=fail_marker), \
+                mock.patch.object(test.builder, '_build', side_effect=build):
+            self.assertFalse(test.build(cancel_event=cancel))
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+        self.assertFalse(test.builder.finished_path.exists())
+        self.assertFalse(test.builder.path.exists())
+        self.assertFalse(test.build_origin_path.exists())
+        self.assertEqual((test.build_path/'payload').read_text(), 'build output')
+
+    def test_build_lock_waits_are_cancellable(self):
+        """Cancellation interrupts local and cross-process lock waits."""
+        for local in (True, False):
+            with self.subTest(local=local):
+                cfg = self._quick_test_cfg()
+                cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+                test = self._quick_test(cfg, build=False, finalize=False)
+                tracker = MultiBuildTracker().register(test)
+                cancel = threading.Event()
+                results = []
+                started = threading.Event()
+
+                def run():
+                    started.set()
+                    results.append(test.builder.build(test.id, tracker, cancel))
+
+                if local:
+                    held = tracker.tracker.make_lock_context(
+                        test.builder.build_hash)
+                else:
+                    held = builder._build_file_lock(
+                        test.builder.path.with_suffix('.lock'))
+                thread = threading.Thread(target=run)
+                with held, mock.patch.object(test.builder, '_build') as build:
+                    thread.start()
+                    self.assertTrue(started.wait(5))
+                    thread.join(0.3)
+                    self.assertTrue(thread.is_alive())
+                    cancel.set()
+                    thread.join(5)
+                    self.assertFalse(thread.is_alive())
+                    build.assert_not_called()
+                self.assertEqual(results, [False])
+                self.assertEqual(test.status.current().state, STATES.ABORTED)
+
+    def test_testset_aborts_while_other_build_lock_is_held(self):
+        """A failure must not wait for another process's long build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        blocked = self._quick_test(cfg, build=False, finalize=False)
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        failed = self._quick_test(cfg, build=False, finalize=False)
+        test_set = TestSet(self.pav_cfg, 'cancel_wait', [], ignore_errors=False)
+        test_set.ready_to_build = [failed, blocked]
+        waiting = threading.Event()
+        errors = []
+        file_lock = builder._build_file_lock
+        blocked_lock = blocked.builder.path.with_suffix('.lock')
+
+        @contextmanager
+        def observe_lock(path, timeout=None):
+            if path == blocked_lock:
+                waiting.set()
+            with file_lock(path, timeout=timeout):
+                yield
+
+        def fail_build(path, cancel_event, test_id, tracker):
+            if not waiting.wait(5):
+                raise AssertionError('Other build did not reach its lock')
+            path.mkdir()
+            tracker.fail('simulated build failure')
+            return False
+
+        def run():
+            try:
+                test_set.build()
+            except Exception as err:
+                errors.append(err)
+
+        thread = threading.Thread(target=run)
+        try:
+            with file_lock(blocked_lock), \
+                    mock.patch.object(builder, '_build_file_lock', observe_lock), \
+                    mock.patch.object(blocked.builder, '_build') as blocked_build, \
+                    mock.patch.object(failed.builder, '_build', side_effect=fail_build):
+                thread.start()
+                thread.join(8)
+                self.assertFalse(thread.is_alive())
+                blocked_build.assert_not_called()
+        finally:
+            if thread.ident is not None:
+                thread.join(10)
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], TestSetError)
+        self.assertTrue(blocked.complete)
+        self.assertEqual(blocked.status.current().state, STATES.ABORTED)
 
     def test_unrelated_build_reference_does_not_wait(self):
         """An unrelated or abandoned lock must not block saving a test."""
@@ -534,9 +667,9 @@ class BuilderTests(PavTestCase):
         file_lock = builder._build_file_lock
 
         @contextmanager
-        def observe_lock(path):
+        def observe_lock(path, timeout=None):
             waiting.set()
-            with file_lock(path):
+            with file_lock(path, timeout=timeout):
                 yield
 
         def rebuild(path, cancel_event, test_id, tracker):
