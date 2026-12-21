@@ -328,7 +328,10 @@ class TestRun(TestAttributes):
         script = self.make_script(script, 'run')
         script.write(self.run_tmpl_path)
 
-        self.save_attributes()
+        # Publish the build reference atomically with respect to cleanup's
+        # usage snapshot. The build itself uses a separate per-build lock.
+        with builder._build_file_lock(self.working_dir/'builds.lock'):
+            self.save_attributes()
         self.status.set(STATES.CREATED, "Test directory setup complete.")
 
         self.saved = True

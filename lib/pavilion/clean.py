@@ -10,9 +10,6 @@ from pavilion import groups
 from pavilion.builder import TestBuilder, _build_file_lock
 from pavilion.errors import LockfileError
 from pavilion.test_run import TestAttributes
-from pavilion.timing import RateLimiter
-
-from flufl.lock import Lock
 
 
 def delete_tests(pav_cfg, id_dir: Path, filter_func, verbose: bool = False):
@@ -52,23 +49,16 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     :param verbose: Bool to determine if verbose output or not.
     """
 
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-
-    filter_builds = partial(_filter_unused_builds, used_build_paths)
-
     count = 0
-
-    lock_path = builds_dir.with_suffix('.lock')
     msgs = []
-    with Lock(lock_path, lifetime=3) as lock:
-        refresh_limiter = RateLimiter(lock.refresh, cooldown=0.3)
+    lock_path = builds_dir.with_suffix('.lock')
+    with _build_file_lock(lock_path):
+        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+        filter_builds = partial(_filter_unused_builds, used_build_paths)
 
         for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
-            refresh_limiter()
             try:
                 with _build_file_lock(path.with_suffix('.lock'), timeout=0):
-                    if path.name in _get_used_build_paths(pav_cfg, tests_dir):
-                        continue
                     shutil.rmtree(path.as_posix())
                     path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
             except (TimeoutError, LockfileError):
@@ -90,13 +80,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                 if path.name in used_build_paths or not path.is_dir():
                     continue
 
-                refresh_limiter()
                 build_path = builds_dir/path.name
                 try:
                     with _build_file_lock(build_path.with_suffix('.lock'),
                                           timeout=0):
-                        if path.name in _get_used_build_paths(pav_cfg, tests_dir):
-                            continue
                         if build_path.exists():
                             shutil.rmtree(build_path.as_posix())
                             if verbose:
@@ -190,31 +177,29 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
     :param verbose: Print output
     """
 
-    # Avoid anything that matches build hash in this list
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-
     msgs = []
-    for path in build_dir.iterdir():
-        # Not responsible for deleting build hash directories.
-        if path.is_dir():
-            continue
-        # Don't remove anything associated with a used build hash.
-        if path.stem in used_build_paths:
-            continue
+    with _build_file_lock(build_dir.with_suffix('.lock')):
+        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+        for path in build_dir.iterdir():
+            # Not responsible for deleting build hash directories.
+            if path.is_dir():
+                continue
+            # Don't remove anything associated with a used build hash.
+            if path.stem in used_build_paths:
+                continue
 
-        # Lock files must only be removed by their owner. A snapshot of test
-        # runs cannot establish that a lock is unused.
-        if not path.name.endswith('.log'):
-            continue
-        try:
-            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
-                if path.stem in _get_used_build_paths(pav_cfg, tests_dir):
-                    continue
-                path.unlink()
-                if verbose:
-                    msgs.append("Removed lingering build file {}."
-                                .format(path.name))
-        except (TimeoutError, LockfileError, FileNotFoundError):
-            continue
+            # Lock files must only be removed by their owner. A snapshot of test
+            # runs cannot establish that a lock is unused.
+            if not path.name.endswith('.log'):
+                continue
+            try:
+                with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                    path.unlink()
+                    if verbose:
+                        msgs.append("Removed lingering build file {}."
+                                    .format(path.name))
+            except (TimeoutError, LockfileError, FileNotFoundError):
+                continue
+
 
     return msgs

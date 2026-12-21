@@ -1,10 +1,12 @@
 import json
+import os
 import shutil
 import threading
 import time
 from unittest import mock
 
 from pavilion import arguments
+from pavilion import builder
 from pavilion import clean
 from pavilion import commands
 from pavilion import plugins
@@ -170,8 +172,8 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(thread.is_alive())
         self.assertFalse(lock_path.exists())
 
-    def test_clean_rechecks_used_build_after_scan(self):
-        """A newly saved run protects its build after the initial scan."""
+    def test_clean_scans_used_builds_once_per_pass(self):
+        """Each cleanup pass scans test runs once regardless of candidates."""
         builds = self.working_dir/'builds'
         tests = self.working_dir/'test_runs'
         installs = self.working_dir/'spack_installs'
@@ -188,13 +190,81 @@ class CancelCmdTests(PavTestCase):
         install.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, install, ignore_errors=True)
 
+        for index in range(3):
+            orphan_name = 'c' * 15 + str(index)
+            orphan = installs/orphan_name
+            orphan.mkdir()
+            self.addCleanup(shutil.rmtree, orphan, ignore_errors=True)
+            orphan_log = builds/(orphan_name + '.log')
+            orphan_log.touch()
+            self.addCleanup(orphan_log.unlink, missing_ok=True)
+
         with mock.patch.object(clean, '_get_used_build_paths',
-                               side_effect=[set(), {name}, set(), {name}]):
+                               return_value={name}) as scan:
             clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            self.assertEqual(scan.call_count, 1)
             clean.delete_lingering_build_files(self.pav_cfg, builds, tests)
+            self.assertEqual(scan.call_count, 2)
         self.assertTrue(build.exists())
         self.assertTrue(install.exists())
         self.assertTrue(log.exists())
+
+    def test_cleanup_lock_renews_during_slow_scan(self):
+        """A second cleanup cannot pass a long-running usage scan."""
+        builds = self.working_dir/'builds'
+        tests = self.working_dir/'test_runs'
+        builds.mkdir(exist_ok=True)
+        tests.mkdir(exist_ok=True)
+        scanning = threading.Event()
+        renewed = threading.Event()
+        second_scanning = threading.Event()
+        release = threading.Event()
+        errors = []
+        refresh_lock = builder._BuildLock.refresh
+
+        def refresh(lock):
+            if not renewed.is_set():
+                os.utime(lock._claimfile, (1, 1))
+            refresh_lock(lock)
+            if lock._claimfile.stat().st_mtime > 1:
+                renewed.set()
+
+        def scan(*args):
+            if threading.current_thread() is first:
+                scanning.set()
+                if not release.wait(15):
+                    raise AssertionError('Cleanup scan was not released')
+            else:
+                second_scanning.set()
+            return set()
+
+        def run():
+            try:
+                clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            except Exception as err:
+                errors.append(err)
+
+        first = threading.Thread(target=run)
+        second = threading.Thread(target=run)
+        with mock.patch.object(clean, '_get_used_build_paths', side_effect=scan), \
+                mock.patch.object(builder, '_BUILD_LOCK_REFRESH_INTERVAL', 0.01), \
+                mock.patch.object(builder._BuildLock, 'refresh', autospec=True,
+                                  side_effect=refresh):
+            first.start()
+            try:
+                self.assertTrue(scanning.wait(10))
+                self.assertTrue(renewed.wait(10))
+                second.start()
+                self.assertFalse(second_scanning.wait(0.5))
+            finally:
+                release.set()
+                first.join(15)
+                if second.ident is not None:
+                    second.join(15)
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertTrue(second_scanning.is_set())
+        self.assertEqual(errors, [])
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

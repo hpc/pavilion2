@@ -540,6 +540,8 @@ class TestBuilder:
                     return on_success()
         except LockfileError as err:
             tracker.error(str(err))
+            if cancel_event is not None:
+                cancel_event.set()
             return False
         return True
 
