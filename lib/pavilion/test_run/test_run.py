@@ -656,8 +656,11 @@ class TestRun(TestAttributes):
             # evaluated to true
             return True
 
-        if self.builder.build(self.id, tracker=tracker,
-                              cancel_event=cancel_event):
+        copy_failed = False
+
+        def prepare_build():
+            """Copy the shared build while its build lock is held."""
+            nonlocal copy_failed
             # Create the build origin path, to make tracking a test's build
             # a bit easier.
             self.build_origin_path.symlink_to(self.builder.path)
@@ -678,11 +681,20 @@ class TestRun(TestAttributes):
             except errors.TestBuilderError as err:
                 tracker.fail("Error copying build: {}".format(err.args[0]))
                 cancel_event.set()
-            build_success = True
+                copy_failed = True
+                return False
+            return True
 
-        else:
+        build_success = self.builder.build(
+            self.id, tracker=tracker, cancel_event=cancel_event,
+            on_success=prepare_build)
+        if not build_success and not copy_failed:
             try:
                 self.builder.fail_path.rename(self.build_path)
+            except FileNotFoundError:
+                # No failed build directory exists if locking or removal
+                # failed before a build could start.
+                pass
             except OSError as err:
                 tracker.error("Could not move failed build: {}".format(err))
 
@@ -692,8 +704,6 @@ class TestRun(TestAttributes):
                 except FileNotFoundError:
                     # Builds can have symlinks that point to non-existent files.
                     pass
-            build_success = False
-
         self.build_log.symlink_to(self.build_path/'pav_build_log')
 
         if build_success:

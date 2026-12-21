@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Protected reuse and copying of shared builds from concurrent cleanup.
 - Prevented cleanup from removing build locks and from deleting artifacts while
   their builder holds the shared lock, including builds started after the
   cleanup scan.

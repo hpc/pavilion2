@@ -17,7 +17,7 @@ import time
 import signal
 import urllib.parse
 from pathlib import Path
-from typing import Union, Dict, Optional, List, IO
+from typing import Union, Dict, Optional, List, IO, Callable
 from contextlib import contextmanager
 
 import pavilion.config
@@ -500,74 +500,47 @@ class TestBuilder:
             cancel_event.set()
 
     def build(self, test_id: str, tracker: BuildTracker,
-              cancel_event: threading.Event = None) -> bool:
-        """Perform the build if needed, do a soft-link copy of the build
-        directory into our test directory, and note that we've used the given
-        build.
+              cancel_event: threading.Event = None,
+              on_success: Optional[Callable[[], bool]] = None) -> bool:
+        """Build or reuse the shared build and prepare it under its lock.
 
-        :param test_id: The test id for the test initiating this build.
-        :param tracker: A thread-safe tracker object for keeping info on what the
-            build is doing.
-        :param cancel_event: Allows builds to tell each other
-            to die.
-        :return: True if these steps completed successfully.
+        :param test_id: The test id initiating this build.
+        :param tracker: Tracker for build status and errors.
+        :param cancel_event: Event used to cancel related builds.
+        :param on_success: Optional preparation performed before releasing the
+            build lock; return False if preparation fails.
+        :return: True if the build and preparation succeeded.
         """
+        tracker.update(
+            state=STATES.BUILD_WAIT,
+            note="Waiting on lock for build {}.".format(self.name))
+        mb_tracker = tracker.tracker
+        try:
+            with mb_tracker.make_lock_context(self.build_hash), \
+                    _build_file_lock(self.path.parent / f"{self.name}.lock"):
+                if not self.finished_path.exists():
+                    tracker.update(
+                        state=STATES.BUILDING,
+                        note="Starting build {}.".format(self.name))
+                    if self.path.exists() and not self._remove_existing_path(tracker):
+                        return False
+                    if not self._build(self.path, cancel_event, test_id, tracker):
+                        self._name_failed_path(cancel_event, tracker)
+                        return False
+                    try:
+                        self.finished_path.touch()
+                    except OSError:
+                        tracker.warn("Could not touch '<build>.finished' file.")
+                else:
+                    tracker.update(
+                        state=STATES.BUILD_REUSED,
+                        note="Build {s.name} is being reused.".format(s=self))
 
-        if not self.finished_path.exists():
-            # Make sure another test doesn't try to do the build at
-            # the same time.
-            # Note cleanup of failed builds HAS to occur under this lock to
-            # avoid a race condition, even though it would be way simpler to
-            # do it in .build()
-
-            tracker.update(
-                state=STATES.BUILD_WAIT,
-                note="Waiting on lock for build {}.".format(self.name))
-
-            mb_tracker = tracker.tracker
-            # Different trackers and Pavilion processes can build the same
-            # hash, whether their builds run locally or on allocated nodes.
-            try:
-                with mb_tracker.make_lock_context(self.build_hash), \
-                        _build_file_lock(self.path.parent / f"{self.name}.lock"):
-
-                    # Make sure the build wasn't created while we waited for
-                    # the lock.
-                    if not self.finished_path.exists():
-                        tracker.update(
-                            state=STATES.BUILDING,
-                            note="Starting build {}.".format(self.name))
-
-                        # If the build directory exists, we're assuming there was
-                        # an incomplete build at this point.
-                        if self.path.exists():
-                            if not self._remove_existing_path(tracker):
-                                return False
-
-                        if not self._build(self.path, cancel_event, test_id, tracker):
-                            self._name_failed_path(cancel_event, tracker)
-                            return False
-
-                        try:
-                            self.finished_path.touch()
-                        except OSError:
-                            tracker.warn("Could not touch '<build>.finished' file.")
-
-                    else:
-                        tracker.update(
-                            state=STATES.BUILD_REUSED,
-                            note="Build {s.name} created while waiting for build "
-                                "lock.".format(s=self))
-
-            except LockfileError as err:
-                tracker.error(str(err))
-                return False
-
-        else:
-            tracker.update(
-                note=("Build {s.name} is being reused.".format(s=self)),
-                state=STATES.BUILD_REUSED)
-
+                if on_success is not None:
+                    return on_success()
+        except LockfileError as err:
+            tracker.error(str(err))
+            return False
         return True
 
     def create_spack_env(self, build_dir):

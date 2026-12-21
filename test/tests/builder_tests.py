@@ -15,7 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from pavilion import builder, arguments, wget, plugins, commands, extract
+from pavilion import builder, arguments, wget, plugins, commands, extract, clean
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
 from pavilion.errors import LockfileError, TestRunError, TestBuilderError
 from pavilion.status_file import STATES
@@ -207,6 +207,122 @@ class BuilderTests(PavTestCase):
             self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
             self.assertTrue(payload.exists())
             self.assertFalse(test.builder.finished_path.exists())
+
+    def test_cleanup_during_reused_build_copy(self):
+        """Cleanup cannot remove a finished build while it is copied."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        cfg['build']['copy_files'] = ['payload']
+        test = self._quick_test(cfg, build=False, finalize=False)
+        build = test.builder.path
+        build.mkdir()
+        (build/'payload').write_text('shared content')
+        test.builder.finished_path.touch()
+        install = self.working_dir/'spack_installs'/test.builder.name
+        install.mkdir(parents=True)
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+
+        copying = threading.Event()
+        release = threading.Event()
+        results = []
+        copy_build = test.builder.copy_build
+
+        def wait_then_copy(dest):
+            copying.set()
+            if not release.wait(10):
+                raise AssertionError('Copy was not released')
+            return copy_build(dest)
+
+        def run():
+            results.append(test.build())
+
+        thread = threading.Thread(target=run)
+        with mock.patch.object(test.builder, 'copy_build',
+                               side_effect=wait_then_copy), \
+                mock.patch.object(clean, '_get_used_build_paths',
+                                  return_value=set()):
+            thread.start()
+            try:
+                self.assertTrue(copying.wait(10))
+                clean.delete_unused_builds(
+                    self.pav_cfg, build.parent, self.working_dir/'test_runs')
+                self.assertTrue((build/'payload').exists())
+                self.assertTrue(test.builder.finished_path.exists())
+                self.assertTrue(install.exists())
+            finally:
+                release.set()
+                thread.join(15)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [True])
+        self.assertEqual((test.build_path/'payload').read_text(),
+                         'shared content')
+        self.assertEqual(test.status.current().state, STATES.BUILD_DONE)
+
+    def test_reused_build_copy_failure(self):
+        """A copy error fails the run without removing the shared build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        test.builder.path.mkdir()
+        test.builder.finished_path.touch()
+        self.addCleanup(shutil.rmtree, test.builder.path, ignore_errors=True)
+        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+
+        with mock.patch.object(test.builder, 'copy_build',
+                               side_effect=TestBuilderError('copy failed')):
+            self.assertFalse(test.build())
+
+        self.assertTrue(test.builder.path.exists())
+        self.assertTrue(test.builder.finished_path.exists())
+        self.assertNotEqual(test.status.current().state, STATES.BUILD_DONE)
+
+    def test_rebuild_if_cleanup_wins_lock(self):
+        """Recheck the finished marker after waiting for cleanup's lock."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        cfg['build']['copy_files'] = ['payload']
+        test = self._quick_test(cfg, build=False, finalize=False)
+        build = test.builder.path
+        build.mkdir()
+        (build/'payload').write_text('old')
+        test.builder.finished_path.touch()
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+        waiting = threading.Event()
+        results = []
+        file_lock = builder._build_file_lock
+
+        @contextmanager
+        def observe_lock(path):
+            waiting.set()
+            with file_lock(path):
+                yield
+
+        def rebuild(path, cancel_event, test_id, tracker):
+            path.mkdir()
+            (path/'payload').write_text('rebuilt')
+            return True
+
+        thread = threading.Thread(target=lambda: results.append(test.build()))
+        lock_path = build.with_suffix('.lock')
+        with mock.patch.object(builder, '_build_file_lock', observe_lock), \
+                mock.patch.object(test.builder, '_build', side_effect=rebuild):
+            try:
+                with file_lock(lock_path):
+                    thread.start()
+                    self.assertTrue(waiting.wait(10))
+                    shutil.rmtree(build)
+                    test.builder.finished_path.unlink()
+            finally:
+                if thread.ident is not None:
+                    thread.join(15)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(results, [True])
+        self.assertEqual((test.build_path/'payload').read_text(), 'rebuilt')
 
     def test_setup_build_dir(self):
         """Make sure we can correctly handle all of the various archive
