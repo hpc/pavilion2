@@ -142,6 +142,76 @@ class BuilderTests(PavTestCase):
             self.assertEqual(results, [True, True])
             self.assertEqual(build.call_count, 1)
 
+    def test_lock_refresh_failure_after_link_cleans_owned_lock(self):
+        """A failed initial refresh must not strand the acquired link."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            touch = builder._BuildLock._touch
+            calls = []
+
+            def fail_after_link(lock, *args, **kwargs):
+                calls.append(lock._claimfile)
+                if len(calls) == 2:
+                    raise OSError(errno.EIO, 'refresh failed')
+                return touch(lock, *args, **kwargs)
+
+            with mock.patch.object(builder._BuildLock, '_touch',
+                                   autospec=True, side_effect=fail_after_link):
+                with self.assertRaisesRegex(OSError, 'refresh failed'):
+                    with builder._build_file_lock(path):
+                        self.fail('Lock acquisition should fail')
+            self.assertFalse(path.exists())
+            self.assertFalse(calls[0].exists())
+            with builder._build_file_lock(path, timeout=0):
+                self.assertTrue(path.exists())
+
+    def test_lock_refresh_failure_preserves_replaced_lock(self):
+        """Acquisition cleanup must not remove another owner's lock."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            touch = builder._BuildLock._touch
+            calls = []
+
+            def replace_after_link(lock, *args, **kwargs):
+                calls.append(lock._claimfile)
+                if len(calls) == 2:
+                    path.unlink()
+                    path.write_text('another owner')
+                    raise OSError(errno.EIO, 'refresh failed')
+                return touch(lock, *args, **kwargs)
+
+            with mock.patch.object(builder._BuildLock, '_touch',
+                                   autospec=True, side_effect=replace_after_link):
+                with self.assertRaisesRegex(OSError, 'refresh failed'):
+                    with builder._build_file_lock(path):
+                        self.fail('Lock acquisition should fail')
+            self.assertEqual(path.read_text(), 'another owner')
+            self.assertFalse(calls[0].exists())
+
+    def test_lock_refresh_failure_keeps_unverifiable_lock(self):
+        """Keep both links if ownership cannot be checked safely."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            touch = builder._BuildLock._touch
+            calls = []
+
+            def fail_after_link(lock, *args, **kwargs):
+                calls.append(lock._claimfile)
+                if len(calls) == 2:
+                    raise OSError(errno.EIO, 'refresh failed')
+                return touch(lock, *args, **kwargs)
+
+            with mock.patch.object(builder._BuildLock, '_touch',
+                                   autospec=True, side_effect=fail_after_link), \
+                    mock.patch('os.path.samefile',
+                               side_effect=PermissionError('cannot verify')):
+                with self.assertRaisesRegex(PermissionError, 'cannot verify'):
+                    with builder._build_file_lock(path):
+                        self.fail('Lock acquisition should fail')
+            self.assertTrue(path.exists())
+            self.assertTrue(calls[0].exists())
+            self.assertTrue(os.path.samefile(path, calls[0]))
+
     def test_expired_build_lock_is_not_broken(self):
         """An expired lease must not allow another builder to proceed."""
         with tempfile.TemporaryDirectory() as tmp:

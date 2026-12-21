@@ -54,6 +54,18 @@ def _build_cancelled(cancel_event: Optional[threading.Event],
 class _BuildLock(Lock):
     """Never break an expired lock: its builder may still be running."""
 
+    def _cleanup_failed_acquisition(self):
+        """Remove our link if the first refresh fails after acquisition."""
+        try:
+            if os.path.samefile(self._claimfile, self._lockfile):
+                os.unlink(self._lockfile)
+        except FileNotFoundError:
+            pass
+        try:
+            self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+
     def _break(self):
         # flufl creates this contender's claim before attempting acquisition.
         try:

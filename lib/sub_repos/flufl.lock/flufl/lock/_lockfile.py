@@ -8,6 +8,7 @@
 # - Modified Lock class to take `Path` object instead of string (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Replaced custom `TimeOutError` with native Python `TimeoutError` (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Distinguish lock contention timeouts from filesystem timeouts (2026)
+# - Allow lock types to handle a failed initial refresh after linking (2026)
 #
 # Original license text is included in LICENSE file.
 
@@ -356,12 +357,6 @@ class Lock:
             # test for a hard count of exactly 2 links.
             try:
                 os.link(self._claimfile, self._lockfile)
-                # If we got here, we know we got the lock, and never
-                # had it before, so we're done.  Just touch it again for the
-                # fun of it.
-                log.debug('got the lock: {}'.format(self._lockfile))
-                self._touch()
-                break
             except OSError as error:
                 # The link failed for some reason, possibly because someone
                 # else already has the lock (i.e. we got an EEXIST), or for
@@ -394,6 +389,16 @@ class Lock:
                     raise AlreadyLockedError('We already had the lock')
                 # Otherwise, someone else has the lock
                 pass
+            else:
+                # If refresh fails, __enter__ will not reach __exit__. Let
+                # the lock type clean up the failed acquisition.
+                log.debug('got the lock: {}'.format(self._lockfile))
+                try:
+                    self._touch()
+                except BaseException:
+                    self._cleanup_failed_acquisition()
+                    raise
+                break
             # We did not acquire the lock, because someone else already has
             # it.  Have we timed out in our quest for the lock?
             if timeout_time is not None and timeout_time < datetime.now():
@@ -417,6 +422,11 @@ class Lock:
             elif not loopcount % 100:
                 log.debug('waiting for claim: {}'.format(self._lockfile))
             self._sleep()
+
+    def _cleanup_failed_acquisition(self) -> None:
+        """Clean up a claim after the initial refresh fails."""
+        with suppress(FileNotFoundError):
+            os.unlink(self._claimfile)
 
     # 2020-06-27(bwarsaw): `unconditionally` should really be a keyword-only
     # argument, but those didn't exist when this library was originally
