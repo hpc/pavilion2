@@ -65,9 +65,8 @@ class CleanCommand(Command):
             rm_tests_count, msgs = clean.delete_tests(
                 pav_cfg, tests_dir, filter_func, args.verbose)
 
-            if args.verbose:
-                for msg in msgs:
-                    output.fprint(self.outfile, msg, color=output.YELLOW)
+            for msg in msgs:
+                output.fprint(self.errfile, msg, color=output.YELLOW)
             output.fprint(self.outfile, "Removed {} test(s).".format(rm_tests_count),
                           color=output.GREEN, clear=True)
 
@@ -75,9 +74,8 @@ class CleanCommand(Command):
         series_dir = pav_cfg.working_dir / 'series'       # type: Path
         output.fprint(self.outfile, "Removing Series...", end=end)
         rm_series_count, msgs = clean.delete_series(pav_cfg, series_dir, args.verbose)
-        if args.verbose:
-            for msg in msgs:
-                output.fprint(self.outfile, msg, color=output.YELLOW)
+        for msg in msgs:
+            output.fprint(self.errfile, msg, color=output.YELLOW)
         output.fprint(self.outfile, "Removed {} series.".format(rm_series_count),
                       color=output.GREEN, clear=True)
 
@@ -91,17 +89,15 @@ class CleanCommand(Command):
                                                                args.verbose)
             msgs.extend(clean.delete_lingering_build_files(pav_cfg, builds_dir, tests_dir,
                                                            args.verbose))
-            if args.verbose:
-                for msg in msgs:
-                    output.fprint(self.outfile, msg, color=output.YELLOW)
+            for msg in msgs:
+                output.fprint(self.errfile, msg, color=output.YELLOW)
             output.fprint(self.outfile, "Removed {} build(s).".format(rm_builds_count),
                           color=output.GREEN, clear=True)
 
 
         deleted_groups, msgs = clean.clean_groups(pav_cfg)
-        if args.verbose:
-            for msg in msgs:
-                output.fprint(self.outfile, msg, color=output.YELLOW)
+        for msg in msgs:
+            output.fprint(self.errfile, msg, color=output.YELLOW)
         output.fprint(self.outfile,
                       "Removed {} test groups that became empty.".format(deleted_groups),
                       color=output.GREEN, clear=True)

@@ -19,9 +19,20 @@ def delete_tests(pav_cfg, id_dir: Path, filter_func, verbose: bool = False):
 
     if filter_func is None:
         filter_func = dir_db.default_filter
-    return dir_db.delete(pav_cfg, id_dir, filter_func,
-                         transform=TestAttributes,
-                         verbose=verbose)
+    errors = []
+
+    def load_test(path: Path):
+        try:
+            return TestAttributes(path)
+        except PermissionError as err:
+            errors.append("Could not inspect test {}: {}".format(path, err))
+            raise
+
+    # Preserve the existing index name used by TestAttributes.
+    load_test.__name__ = TestAttributes.__name__
+    count, msgs = dir_db.delete(pav_cfg, id_dir, filter_func,
+                                transform=load_test, verbose=verbose)
+    return count, errors + msgs
 
 
 def _delete_series_filter(path: Path) -> bool:
@@ -51,7 +62,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     :param verbose: Bool to determine if verbose output or not.
     """
 
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    try:
+        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    except PermissionError as err:
+        return 0, ["Could not inspect test runs; keeping builds: {}".format(err)]
 
     filter_builds = partial(_filter_unused_builds, used_build_paths)
 
@@ -164,6 +178,8 @@ def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:
             try:
                 used_builds.add(Path(os.readlink(
                     build_origin_symlink.as_posix())).name)
+            except PermissionError:
+                raise
             except OSError:
                 pass
 
@@ -184,7 +200,10 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
     """
 
     # Avoid anything that matches build hash in this list
-    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    try:
+        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    except PermissionError as err:
+        return ["Could not inspect test runs; keeping build files: {}".format(err)]
 
     msgs = []
     for path in build_dir.iterdir():
