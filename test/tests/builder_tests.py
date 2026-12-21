@@ -1,15 +1,18 @@
 import copy
 import io
+import os
 import pathlib
 import shutil
 import stat
+import tarfile
 import threading
 import time
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 
-from pavilion import builder, arguments, wget, plugins, commands
+from pavilion import builder, arguments, wget, plugins, commands, extract
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
 from pavilion.errors import TestRunError, TestBuilderError
 from pavilion.status_file import STATES
@@ -163,6 +166,40 @@ class BuilderTests(PavTestCase):
             file = pathlib.Path(file)
             self._cmp_files(test_archives/file,
                             test.builder.path/file.name)
+
+    def test_tar_extract_ignores_missing_mode(self):
+        """Ensure Python's data-filtered tar members can be extracted."""
+
+        tar = object.__new__(extract.FixedTarFile)
+        tar._umask = 0o022
+
+        # Python 3.14's default tarfile extraction filter sets directory
+        # modes to None. Pavilion must leave those permissions unchanged.
+        tar.chmod(SimpleNamespace(mode=None), self.pav_cfg.working_dir)
+
+    def test_tar_directory_permissions_in_build(self):
+        """The build sees restrictive archived directory permissions."""
+        archive = self.pav_cfg.working_dir / 'permissions.tar'
+        with tarfile.open(str(archive), 'w') as tar:
+            directory = tarfile.TarInfo('private')
+            directory.type = tarfile.DIRTYPE
+            directory.mode = 0o700
+            tar.addfile(directory)
+
+        config = self._quick_test_cfg()
+        config['shebang'] = '#!/bin/bash'
+        config['build']['source_path'] = str(archive)
+        config['build']['cmds'] = [
+            "python3 -c 'import os, stat; "
+            "assert stat.S_IMODE(os.stat(\".\").st_mode) == 0o700'"
+        ]
+        old_umask = os.umask(0o022)
+        try:
+            self.pav_cfg['umask'] = '0022'
+            test = self._quick_test(config, build=False, finalize=False)
+            self.assertTrue(test.build())
+        finally:
+            os.umask(old_umask)
 
     def test_create_file(self):
         """Check that build time file creation is working correctly."""

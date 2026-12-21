@@ -18,6 +18,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   after their shared build has been removed.
 - Fixed a race condition which caused result loggers to sometimes read tests' result files before
   they had been fully written, resulting in `null` results and missing keys in the result log.
+- Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
+  to run after extracting source archives.
+- Preserved restrictive directory permissions when extracting build archives
+  on Python 3.14 while retaining the tar data filter's safety checks.
+- Fixed concurrent series ID counter testing on Python 3.14, whose default
+  multiprocessing start method requires pickleable worker functions.
+- Fixed file logging on Python 3.14, whose handler implementation requires
+  an in-process lock in addition to Pavilion's cross-process file lock.
+- Fixed parallel result parsing in threaded runs using spawned workers that
+  initialize configured plugins without inheriting locks from the parent.
+- Fixed resolved directory copying on Python 3.14, which reports circular
+  symlinks as self-resolving paths instead of raising an exception.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when

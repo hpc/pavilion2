@@ -49,15 +49,9 @@ class LockFileRotatingFileHandler(logging.Handler):
 
         super().__init__()
 
-    # We don't need threading based locks.
     def _do_nothing(self):
-        """createLock, acquire, release, flush, and close do nothing in
-        this handler implementation."""
+        """Flush and close do nothing in this handler implementation."""
 
-    # We don't need thread based locking.
-    createLock = _do_nothing
-    acquire = _do_nothing
-    release = _do_nothing
     # The log file is opened, flushed and closed for each write.
     flush = _do_nothing
     close = _do_nothing

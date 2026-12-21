@@ -9,6 +9,13 @@ from pavilion.counter import SeriesIDCounter, TestIDCounter
 from pavilion.test_ids import SeriesID, TestID
 
 
+def _series_id_worker(series_dir, result_queue):
+    """Get a series ID in a separate process and report it."""
+
+    counter = SeriesIDCounter(series_dir)
+    result_queue.put(str(next(counter)))
+
+
 class CounterTests(PavTestCase):
     """Tests for the SeriesIDCounter and TestIDCounter utilities."""
 
@@ -88,27 +95,23 @@ class CounterTests(PavTestCase):
         should serialize access so that the generated IDs are distinct.
         """
 
-        # Helper function executed in a subprocess.
-        def worker(tmp_dir, result_queue):
-            counter = SeriesIDCounter(tmp_dir)
-            sid = next(counter)
-            result_queue.put(str(sid))
-
         # Use a multiprocessing.Queue to collect results.
         result_queue = multiprocessing.Queue()
-        
+
         # Start two processes that both use the same directory.
-        p1 = multiprocessing.Process(target=worker, args=(self.series_dir, result_queue))
-        p2 = multiprocessing.Process(target=worker, args=(self.series_dir, result_queue))
+        p1 = multiprocessing.Process(
+            target=_series_id_worker, args=(self.series_dir, result_queue))
+        p2 = multiprocessing.Process(
+            target=_series_id_worker, args=(self.series_dir, result_queue))
         p1.start()
         p2.start()
         p1.join()
         p2.join()
 
-        ids = []
+        self.assertEqual(p1.exitcode, 0)
+        self.assertEqual(p2.exitcode, 0)
 
-        while not result_queue.empty():
-            ids.append(result_queue.get())
+        ids = [result_queue.get(timeout=1) for _ in range(2)]
 
         # There should be exactly two IDs and they should be different.
         self.assertEqual(len(ids), 2)
