@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Keep build-lock handling in Pavilion while using the bundled flufl.lock
+  library unchanged.
 - Retain unverifiable build-lock claims and remove unlinked claims when the
   initial touch fails.
 - Release a newly linked build lock if its initial refresh fails.

@@ -322,6 +322,10 @@ class WGetError(RuntimeError):
 class TestGroupError(PavilionError):
     """Errors thrown when managing test groups."""
 
+class LockTimeoutError(TimeoutError):
+    """A Pavilion build lock could not be acquired in time."""
+
+
 class LockfileError(PavilionError):
     """Errors relating to lockfiles."""
 

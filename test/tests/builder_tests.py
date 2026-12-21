@@ -18,10 +18,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from flufl.lock import LockTimeoutError, NotLockedError
+from flufl.lock import NotLockedError
 from pavilion import builder, arguments, wget, plugins, commands, extract, clean
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
-from pavilion.errors import (LockfileError, TestRunError, TestBuilderError,
+from pavilion.errors import (LockfileError, LockTimeoutError, TestRunError,
+                             TestBuilderError,
                              TestSetError)
 from pavilion.series.test_set import TestSet
 from pavilion.status_file import STATES
@@ -207,7 +208,11 @@ class BuilderTests(PavTestCase):
                 with mock.patch.object(builder._BuildLock, '_touch',
                                        autospec=True,
                                        side_effect=fail_after_link), \
-                        mock.patch('os.path.samefile', side_effect=check_error):
+                        mock.patch('os.path.samefile',
+                                   side_effect=check_error), \
+                        mock.patch.object(
+                            builder._BuildLock, '_discard_unlinked_claim',
+                            side_effect=AssertionError('unsafe cleanup')):
                     with self.assertRaisesRegex(type(check_error),
                                                 'cannot verify'):
                         with builder._build_file_lock(path):
@@ -230,6 +235,38 @@ class BuilderTests(PavTestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
             with builder._build_file_lock(path, timeout=0):
                 self.assertTrue(path.exists())
+
+    def test_failed_claim_write_removes_unlinked_claim(self):
+        """A partially written claim is removed when acquisition fails."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+
+            def fail_write(lock):
+                lock._claimfile.write_text('partial')
+                raise OSError(errno.ENOSPC, 'claim write failed')
+
+            with mock.patch.object(builder._BuildLock, '_write',
+                                   autospec=True, side_effect=fail_write):
+                with self.assertRaisesRegex(OSError, 'claim write failed'):
+                    with builder._build_file_lock(path):
+                        self.fail('Lock acquisition should fail')
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_wait_error_removes_contender_claim(self):
+        """A filesystem error while waiting leaves the owner untouched."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            owner = builder._BuildLock(path)
+            contender = builder._BuildLock(path)
+            with owner:
+                with mock.patch.object(
+                        builder._BuildLock, '_releasetime',
+                        new_callable=mock.PropertyMock,
+                        side_effect=OSError(errno.EIO, 'stat failed')):
+                    with self.assertRaisesRegex(OSError, 'stat failed'):
+                        contender.lock()
+                self.assertTrue(os.path.samefile(path, owner._claimfile))
+                self.assertFalse(contender._claimfile.exists())
 
     def test_initial_lock_touch_failure_retains_active_claim(self):
         """A repeated acquisition failure must not unlink an active claim."""
@@ -427,7 +464,7 @@ class BuilderTests(PavTestCase):
                 (str(self.PAV_ROOT_DIR/'lib'), tmp))
             result = subprocess.run(
                 [sys.executable, '-c',
-                 'import flufl.lock, flufl.pavilion_probe; '
+                 'import pavilion; import flufl.lock, flufl.pavilion_probe; '
                  'assert flufl.pavilion_probe.VALUE == 42'],
                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 universal_newlines=True, timeout=30)
@@ -485,6 +522,18 @@ class BuilderTests(PavTestCase):
         self.assertEqual(write.call_count, 1)
         self.assertTrue(cancel.is_set())
         self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+
+    def test_filesystem_timeout_matching_contention_message(self):
+        """A filesystem timeout with flufl's message still propagates."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            error = TimeoutError('Could not acquire the lock')
+            with mock.patch.object(builder._BuildLock, '_write',
+                                   side_effect=error):
+                with self.assertRaises(TimeoutError) as caught:
+                    with builder._build_file_lock(path, timeout=0):
+                        self.fail('Lock acquisition should fail')
+            self.assertIs(caught.exception, error)
 
     def test_contention_timeouts_remain_timeout_errors(self):
         """Local and filesystem contention use a distinct timeout type."""

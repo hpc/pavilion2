@@ -7,14 +7,14 @@ from bisect import bisect_right
 from pathlib import Path
 from typing import List, Tuple
 
-from flufl.lock import LockError, LockTimeoutError
+from flufl.lock import LockError
 
 from pavilion import dir_db
 from pavilion import groups
 from pavilion import utils
 from pavilion.builder import (TestBuilder, _build_file_lock,
                               _build_reference_lock_path)
-from pavilion.errors import LockfileError, TestRunError
+from pavilion.errors import LockfileError, LockTimeoutError, TestRunError
 from pavilion.test_run import TestAttributes
 from pavilion.test_ids import TestID
 

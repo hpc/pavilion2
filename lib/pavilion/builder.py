@@ -24,8 +24,9 @@ import pavilion.config
 import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
-from flufl.lock import Lock, LockError, LockTimeoutError
-from pavilion.errors import LockfileError, TestBuilderError, TestConfigError
+from flufl.lock import Lock, LockError
+from pavilion.errors import (LockfileError, LockTimeoutError, TestBuilderError,
+                             TestConfigError)
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
 from pavilion.test_config.spack import SpackEnvConfig
@@ -51,8 +52,72 @@ def _build_cancelled(cancel_event: Optional[threading.Event],
     return False
 
 
+class _AcquisitionTouchError(BaseException):
+    """Carry a touch error through flufl's acquisition handler."""
+
+    def __init__(self, error):
+        self.error = error
+
+
 class _BuildLock(Lock):
     """Never break an expired lock: its builder may still be running."""
+
+    def _discard_unlinked_claim(self):
+        """Discard our claim only when it has no other hard links."""
+        try:
+            if self._claimfile.stat().st_nlink == 1:
+                self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+
+    def lock(self, timeout=None):
+        """Acquire using flufl while handling Pavilion-specific failures."""
+        touch = self._touch
+        touch_count = 0
+
+        def acquisition_touch(*args, **kwargs):
+            nonlocal touch_count
+            touch_count += 1
+            try:
+                return touch(*args, **kwargs)
+            except BaseException as error:
+                try:
+                    if touch_count == 1:
+                        self._discard_unlinked_claim()
+                    else:
+                        self._cleanup_failed_acquisition()
+                except BaseException as cleanup_error:
+                    error = cleanup_error
+                # flufl catches OSError from its post-link touch as if the
+                # link itself failed. Preserve the original error instead.
+                raise _AcquisitionTouchError(error) from error
+
+        original = self.__dict__.get('_touch')
+        self._touch = acquisition_touch
+        try:
+            super().lock(timeout)
+        except _AcquisitionTouchError as err:
+            raise err.error from None
+        except TimeoutError as err:
+            self._discard_unlinked_claim()
+            # Check the origin as well as the message: a filesystem
+            # timeout must not be mistaken for lock contention.
+            traceback = err.__traceback__
+            while traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if (traceback.tb_frame.f_code is Lock.lock.__code__ and
+                    err.errno is None and err.args ==
+                    ('Could not acquire the lock',)):
+                raise LockTimeoutError(str(err)) from err
+            raise
+        except BaseException:
+            self._discard_unlinked_claim()
+            raise
+        finally:
+            if original is None:
+                del self._touch
+            else:
+                self._touch = original
 
     def _cleanup_failed_acquisition(self):
         """Remove our link if the first refresh fails after acquisition."""

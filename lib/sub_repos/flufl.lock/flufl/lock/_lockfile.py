@@ -7,9 +7,6 @@
 # - Remove dependencies on third-party `psutil`, `public`, and `typing_extensions` packages (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Modified Lock class to take `Path` object instead of string (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Replaced custom `TimeOutError` with native Python `TimeoutError` (2026, Hank Wikle, Los Alamos National Laboratory)
-# - Distinguish lock contention timeouts from filesystem timeouts (2026)
-# - Allow lock types to handle a failed initial refresh after linking (2026)
-# - Remove unlinked claims when their initial touch fails (2026)
 #
 # Original license text is included in LICENSE file.
 
@@ -59,10 +56,6 @@ logging.getLogger('flufl.lock').addHandler(NullHandler())
 
 class LockError(Exception):
     """Base class for all exceptions in this module."""
-
-
-class LockTimeoutError(TimeoutError):
-    """The lock could not be acquired within the requested time."""
 
 
 class AlreadyLockedError(LockError):
@@ -348,17 +341,7 @@ class Lock:
         # I'm nervous about ignoring it.  It seems to be a very rare
         # occurrence, only happens from cron, and has only(?) been observed on
         # Solaris 2.6.
-        try:
-            self._touch()
-        except BaseException:
-            # A lock object can already be holding this claim. Remove it only
-            # if it is not hard-linked to any lock file.
-            try:
-                if self._claimfile.stat().st_nlink == 1:
-                    self._claimfile.unlink()
-            except FileNotFoundError:
-                pass
-            raise
+        self._touch()
         log.debug('laying claim: {}'.format(self._lockfile))
         # For quieting the logging output.
         loopcount = -1
@@ -368,6 +351,12 @@ class Lock:
             # test for a hard count of exactly 2 links.
             try:
                 os.link(self._claimfile, self._lockfile)
+                # If we got here, we know we got the lock, and never
+                # had it before, so we're done.  Just touch it again for the
+                # fun of it.
+                log.debug('got the lock: {}'.format(self._lockfile))
+                self._touch()
+                break
             except OSError as error:
                 # The link failed for some reason, possibly because someone
                 # else already has the lock (i.e. we got an EEXIST), or for
@@ -400,22 +389,12 @@ class Lock:
                     raise AlreadyLockedError('We already had the lock')
                 # Otherwise, someone else has the lock
                 pass
-            else:
-                # If refresh fails, __enter__ will not reach __exit__. Let
-                # the lock type clean up the failed acquisition.
-                log.debug('got the lock: {}'.format(self._lockfile))
-                try:
-                    self._touch()
-                except BaseException:
-                    self._cleanup_failed_acquisition()
-                    raise
-                break
             # We did not acquire the lock, because someone else already has
             # it.  Have we timed out in our quest for the lock?
             if timeout_time is not None and timeout_time < datetime.now():
                 os.unlink(self._claimfile)
                 log.error('timed out')
-                raise LockTimeoutError('Could not acquire the lock')
+                raise TimeoutError('Could not acquire the lock')
             # Okay, we haven't timed out, but we didn't get the lock.  Let's
             # find out if the lock lifetime has expired.  Cache the release
             # time to avoid race conditions.  (LP: #827052)
@@ -433,11 +412,6 @@ class Lock:
             elif not loopcount % 100:
                 log.debug('waiting for claim: {}'.format(self._lockfile))
             self._sleep()
-
-    def _cleanup_failed_acquisition(self) -> None:
-        """Clean up a claim after the initial refresh fails."""
-        with suppress(FileNotFoundError):
-            os.unlink(self._claimfile)
 
     # 2020-06-27(bwarsaw): `unconditionally` should really be a keyword-only
     # argument, but those didn't exist when this library was originally

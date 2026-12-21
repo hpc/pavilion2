@@ -6,7 +6,7 @@ from collections import defaultdict
 from typing import List, ContextManager, Optional
 from contextlib import contextmanager
 
-from flufl.lock import LockTimeoutError
+from pavilion.errors import LockTimeoutError
 
 from pavilion.status_file import STATES
 
