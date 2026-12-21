@@ -1,4 +1,5 @@
 """Provides utility functions for deleting Pavilion working_dir files."""
+import errno
 import os
 import shutil
 import uuid
@@ -16,6 +17,7 @@ from pavilion.errors import LockfileError, TestRunError
 from pavilion.test_run import TestAttributes
 
 _STAGING_PREFIX = '.pav-clean-'
+_REFERENCE_SWEEP_BATCH_SIZE = 32
 
 
 def _stage_build_artifacts(build_path: Path, spack_path: Path = None):
@@ -220,15 +222,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     refs_dir = builds_dir.parent/'build_refs'
     if refs_dir.exists():
         for refs in refs_dir.iterdir():
-            # A known live build cannot be removed. Defer pruning its stale
-            # references so publication is not blocked by a long sweep.
-            if refs.name in used_build_paths or not refs.is_dir():
+            if not refs.is_dir():
                 continue
             try:
-                with _build_file_lock(
-                        _build_reference_lock_path(builds_dir/refs.name),
-                        timeout=0):
-                    _has_live_build_references(builds_dir, refs.name, tests_dir)
+                _prune_build_references(builds_dir, refs, tests_dir)
             except (LockTimeoutError, LockfileError, FileNotFoundError):
                 continue
             except (OSError, LockError) as err:
@@ -275,30 +272,55 @@ def _has_live_build_references(builds_dir: Path, name: str,
 
     live = False
     for ref in entries:
-        test_path = tests_dir/ref.name
-        if test_path.is_dir():
-            # A missing or unreadable attributes file may indicate an
-            # interrupted publication; retain it until it can be inspected.
-            if not (test_path/TestAttributes.ATTR_FILE_NAME).is_file():
-                live = True
-                continue
-            try:
-                if TestAttributes(test_path).build_name == name:
-                    live = True
-                    continue
-            except (OSError, TestRunError, ValueError):
-                live = True
-                continue
-        try:
-            ref.unlink()
-        except FileNotFoundError:
-            pass
+        if _reference_is_live(ref, name, tests_dir):
+            live = True
     if not live:
         try:
             refs.rmdir()
         except FileNotFoundError:
             pass
     return live
+
+
+def _reference_is_live(ref: Path, name: str, tests_dir: Path) -> bool:
+    """Check one reference under its lock and remove it if stale."""
+    test_path = tests_dir/ref.name
+    if test_path.is_dir():
+        # Unreadable attributes may indicate an interrupted publication.
+        if not (test_path/TestAttributes.ATTR_FILE_NAME).is_file():
+            return True
+        try:
+            if TestAttributes(test_path).build_name == name:
+                return True
+        except (OSError, TestRunError, ValueError):
+            return True
+    try:
+        ref.unlink()
+    except FileNotFoundError:
+        pass
+    return False
+
+
+def _prune_build_references(builds_dir: Path, refs: Path,
+                            tests_dir: Path) -> None:
+    """Prune a snapshot in small batches, releasing the publication lock."""
+    # Enumeration is outside the lock. Each entry is revalidated under the
+    # lock, so concurrent publication and removal remain safe.
+    entries = list(refs.iterdir())
+    lock_path = _build_reference_lock_path(builds_dir/refs.name)
+    for offset in range(0, len(entries), _REFERENCE_SWEEP_BATCH_SIZE):
+        with _build_file_lock(lock_path, timeout=0):
+            for ref in entries[offset:offset + _REFERENCE_SWEEP_BATCH_SIZE]:
+                _reference_is_live(ref, refs.name, tests_dir)
+    # Publishers hold the same lock while creating references.
+    with _build_file_lock(lock_path, timeout=0):
+        try:
+            refs.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as err:
+            if err.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                raise
 
 
 def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:

@@ -296,7 +296,7 @@ class BuilderTests(PavTestCase):
         self.assertFalse(test.builder.path.with_suffix('.lock').exists())
 
     def test_launcher_prefers_bundled_libraries(self):
-        """A conflicting inherited PYTHONPATH cannot shadow bundled flufl."""
+        """Working directory and PYTHONPATH cannot shadow bundled flufl."""
         with tempfile.TemporaryDirectory() as tmp:
             shadow = Path(tmp)/'flufl'
             shadow.mkdir()
@@ -307,10 +307,17 @@ class BuilderTests(PavTestCase):
                        PAV_CONFIG_DIR=str(self.pav_config_dir))
             result = subprocess.run(
                 [str(self.PAV_ROOT_DIR/'bin'/'pav'), '--version'],
-                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True, timeout=30)
+                env=env, cwd=tmp, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('Pavilion ', result.stdout)
+
+            # Also exercise the inherited path independently of the cwd.
+            result = subprocess.run(
+                [str(self.PAV_ROOT_DIR/'bin'/'pav'), '--version'],
+                env=env, cwd=str(self.PAV_ROOT_DIR), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
             # Other flufl namespace members remain available after choosing
             # Pavilion's bundled lock implementation.

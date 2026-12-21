@@ -5,6 +5,7 @@ import tempfile
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -220,8 +221,8 @@ class CancelCmdTests(PavTestCase):
         self.assertTrue(install.exists())
         self.assertTrue(log.exists())
 
-    def test_clean_defers_reference_sweep_for_live_build(self):
-        """Live builds do not hold publication locks for a reference sweep."""
+    def test_clean_prunes_live_build_references_in_batches(self):
+        """Prune stale markers without monopolizing the publication lock."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             builds = root/'builds'
@@ -232,22 +233,53 @@ class CancelCmdTests(PavTestCase):
             test = tests/'s1.1'
             test.mkdir()
             (test/'attributes').write_text(json.dumps({'build_name': name}))
+            incomplete = tests/'s1.2'
+            incomplete.mkdir()
             refs = root/'build_refs'/name
             refs.mkdir(parents=True)
             (refs/'s1.1').touch()
+            (refs/'s1.2').touch()
             for index in range(100):
                 (refs/('s2.{}'.format(index + 1))).touch()
 
-            with mock.patch.object(clean, '_has_live_build_references',
-                                   side_effect=AssertionError('unexpected sweep')):
+            # Count entries checked during each acquisition and verify a
+            # publisher can take the lock between batches.
+            original = clean._reference_is_live
+            counts = []
+            lock = clean._build_file_lock
+
+            def check(ref, build_name, tests_dir):
+                counts[-1] += 1
+                return original(ref, build_name, tests_dir)
+
+            @contextmanager
+            def observed_lock(path, **kwargs):
+                with lock(path, **kwargs) as held:
+                    counts.append(0)
+                    yield held
+                with lock(path, timeout=0):
+                    if len(counts) == 1:
+                        published = tests/'s3.1'
+                        published.mkdir()
+                        (published/'attributes').write_text(
+                            json.dumps({'build_name': name}))
+                        (refs/'s3.1').touch()
+
+            with mock.patch.object(clean, '_build_file_lock', observed_lock), \
+                    mock.patch.object(clean, '_reference_is_live', check):
                 count, msgs = clean.delete_unused_builds(
                     {'max_threads': 1}, builds, tests)
             self.assertEqual(count, 0)
             self.assertEqual(msgs, [])
-            self.assertTrue((refs/'s2.1').exists())
+            self.assertGreater(len(counts), 2)
+            self.assertLessEqual(max(counts),
+                                 clean._REFERENCE_SWEEP_BATCH_SIZE)
+            self.assertEqual({path.name for path in refs.iterdir()},
+                             {'s1.1', 's1.2', 's3.1'})
 
-            # Once the build is no longer live, a later cleanup prunes it.
             shutil.rmtree(test)
+            shutil.rmtree(incomplete)
+            shutil.rmtree(tests/'s3.1')
             clean.delete_unused_builds({'max_threads': 1}, builds, tests)
             self.assertFalse(refs.exists())
 
