@@ -140,24 +140,55 @@ class BuilderTests(PavTestCase):
                 self.assertFalse(contender._claimfile.exists())
                 self.assertTrue(owner.is_locked)
 
-    def test_build_lock_refresh_retries(self):
-        """A transient renewal error must not stop later renewals."""
+    def test_build_lock_refresh_extends_lease(self):
+        """The renewal thread extends the actual lock file's lease."""
         renewed = threading.Event()
-        calls = []
+        refresh_lock = builder._BuildLock.refresh
+        expirations = []
 
-        def refresh():
-            calls.append(None)
-            if len(calls) == 1:
-                raise OSError('temporary filesystem error')
+        def refresh(lock):
+            # Force a known old expiration without relying on wall-clock
+            # progress or the filesystem's timestamp resolution.
+            os.utime(lock._claimfile, (1, 1))
+            before = lock._claimfile.stat().st_mtime
+            refresh_lock(lock)
+            expirations.append((before, lock._claimfile.stat().st_mtime))
             renewed.set()
 
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(builder, '_BUILD_LOCK_REFRESH_INTERVAL', 0.01), \
-                mock.patch.object(builder._BuildLock, 'refresh', side_effect=refresh), \
+                mock.patch.object(builder._BuildLock, 'refresh',
+                                  autospec=True, side_effect=refresh):
+            with builder._build_file_lock(Path(tmp)/'build.lock'):
+                self.assertTrue(renewed.wait(5))
+        self.assertGreater(expirations[0][1], expirations[0][0])
+
+    def test_build_lock_refresh_retries(self):
+        """A transient renewal error must not stop later renewals."""
+        renewed = threading.Event()
+        calls = []
+        refresh_lock = builder._BuildLock.refresh
+        expirations = []
+
+        def refresh(lock):
+            calls.append(None)
+            if len(calls) == 1:
+                os.utime(lock._claimfile, (1, 1))
+                raise OSError('temporary filesystem error')
+            before = lock._claimfile.stat().st_mtime
+            refresh_lock(lock)
+            expirations.append((before, lock._claimfile.stat().st_mtime))
+            renewed.set()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(builder, '_BUILD_LOCK_REFRESH_INTERVAL', 0.01), \
+                mock.patch.object(builder._BuildLock, 'refresh',
+                                  autospec=True, side_effect=refresh), \
                 self.assertLogs(builder.LOGGER, level='ERROR') as logs:
             with builder._build_file_lock(Path(tmp)/'build.lock'):
                 self.assertTrue(renewed.wait(5))
         self.assertGreaterEqual(len(calls), 2)
+        self.assertGreater(expirations[0][1], expirations[0][0])
         self.assertIn('temporary filesystem error', logs.output[0])
 
     def test_build_reports_expired_lock(self):
