@@ -399,22 +399,29 @@ class TestSet:
         # We do this here, even for non_local builds, because otherwise the
         # non-local builds can't tell what was built fresh either on a
         # front-end or by other tests rebuilding on nodes.
+        reference_failures = set()
         for test in local_builds + remote_builds:
             if test.rebuild and test.builder.exists():
-                old_name = test.builder.name
-                old_working_dir = test.builder.path.parent.parent
-                if old_name not in deprecated_builds:
-                    deprecated_builds.add(old_name)
-                    test.builder.deprecate()
-                test.builder.rename_build()
-                test.build_name = test.builder.name
-                test._save_build_reference()
-                if old_name != test.builder.name:
-                    old_ref = old_working_dir/'build_refs'/old_name/str(test.id)
-                    try:
-                        old_ref.unlink()
-                    except FileNotFoundError:
-                        pass
+                try:
+                    old_name = test.builder.name
+                    if old_name not in deprecated_builds:
+                        test.builder.deprecate()
+                        deprecated_builds.add(old_name)
+                    test.builder.rename_build()
+                    test.build_name = test.builder.name
+                    test._save_build_reference()
+                except (TestRunError, OSError) as err:
+                    tracker = self.mb_tracker.register(test)
+                    tracker.error("Could not prepare rebuild: {}".format(err))
+                    test.set_run_complete()
+                    reference_failures.add(test)
+                    if not self.ignore_errors:
+                        self._abort_builds(local_builds + remote_builds)
+
+        local_builds = [test for test in local_builds
+                        if test not in reference_failures]
+        remote_builds = [test for test in remote_builds
+                         if test not in reference_failures]
 
         build_names = set([test.builder.name for test in local_builds])
         if self.ignore_errors:

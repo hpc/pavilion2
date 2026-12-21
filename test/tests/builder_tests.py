@@ -18,7 +18,8 @@ from unittest import mock
 from flufl.lock import NotLockedError
 from pavilion import builder, arguments, wget, plugins, commands, extract, clean
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
-from pavilion.errors import LockfileError, TestRunError, TestBuilderError
+from pavilion.errors import (LockfileError, TestRunError, TestBuilderError,
+                             TestSetError)
 from pavilion.series.test_set import TestSet
 from pavilion.status_file import STATES
 from pavilion.test_run import TestAttributes
@@ -284,6 +285,24 @@ class BuilderTests(PavTestCase):
         self.assertEqual(len(runs), 1)
         self.assertNotEqual(runs[0].builder.name, first.builder.name)
 
+    def test_same_build_reference_does_not_wait_for_build(self):
+        """Saving a run need not wait for a long build of the same hash."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        first = self._quick_test(cfg, build=False, finalize=False)
+        runs = []
+        thread = threading.Thread(target=lambda: runs.append(
+            self._quick_test(cfg, build=False, finalize=False)))
+        with builder._build_file_lock(first.builder.path.with_suffix('.lock')):
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(runs), 1)
+            ref = (self.working_dir/'build_refs'/first.builder.name /
+                   str(runs[0].id))
+            self.assertTrue(ref.exists())
+        self.assertEqual(runs[0].builder.name, first.builder.name)
+
     def test_rebuild_publishes_new_build_name(self):
         """Rebuilding persists the renamed build reference before use."""
         cfg = self._quick_test_cfg()
@@ -312,9 +331,86 @@ class BuilderTests(PavTestCase):
         self.assertNotEqual(test.builder.path, old_path)
         self.assertEqual(TestAttributes(test.path).build_name, test.builder.name)
         refs = self.working_dir/'build_refs'
+        with builder._build_file_lock(
+                builder._build_reference_lock_path(old_path)):
+            self.assertFalse(clean._has_live_build_references(
+                old_path.parent, old_path.name, self.working_dir/'test_runs'))
         self.assertFalse((refs/old_path.name/str(test.id)).exists())
         self.assertTrue((refs/test.builder.name/str(test.id)).exists())
         self.assertIn(test, test_set.ready_to_start)
+
+    def test_rebuild_reference_error_is_handled(self):
+        """Handle reference errors for local and node builds per policy."""
+        for ignore_errors in (False, True):
+            for on_nodes in (False, True):
+                with self.subTest(ignore_errors=ignore_errors,
+                                  on_nodes=on_nodes):
+                    cfg = self._quick_test_cfg()
+                    cfg['build']['cmds'] = [
+                        'echo {}'.format(uuid.uuid4().hex)]
+                    failed = self._quick_test(cfg, build=False, finalize=False)
+                    failed.builder.path.mkdir()
+                    failed.builder.finished_path.touch()
+                    self.addCleanup(shutil.rmtree, failed.builder.path,
+                                    ignore_errors=True)
+                    self.addCleanup(_unlink_if_present,
+                                    failed.builder.finished_path)
+                    old_name = failed.build_name
+                    failed.rebuild = True
+                    failed.build_local = not on_nodes
+
+                    cfg['build']['cmds'] = [
+                        'echo {}'.format(uuid.uuid4().hex)]
+                    other = self._quick_test(cfg, build=False, finalize=False)
+                    other.builder.path.mkdir()
+                    other.builder.finished_path.touch()
+                    self.addCleanup(shutil.rmtree, other.builder.path,
+                                    ignore_errors=True)
+                    self.addCleanup(_unlink_if_present,
+                                    other.builder.finished_path)
+                    test_set = TestSet(self.pav_cfg, 'ref_failure', [],
+                                       ignore_errors=ignore_errors)
+                    test_set.ready_to_build = [failed, other]
+                    with mock.patch.object(failed, '_save_build_reference',
+                                           side_effect=TestRunError('ref error')):
+                        if ignore_errors:
+                            test_set.build()
+                        else:
+                            with self.assertRaises(TestSetError):
+                                test_set.build()
+                    self.assertEqual(failed.status.current().state,
+                                     STATES.BUILD_ERROR)
+                    self.assertTrue(failed.complete)
+                    self.assertNotIn(failed, test_set.ready_to_start)
+                    self.assertEqual(TestAttributes(failed.path).build_name,
+                                     old_name)
+                    if ignore_errors:
+                        self.assertIn(other, test_set.ready_to_start)
+                    else:
+                        self.assertTrue(other.complete)
+
+    def test_rebuild_expired_reference_lock(self):
+        """An expired reference lock reports a completed build failure."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        old_path = test.builder.path
+        old_path.mkdir()
+        old_marker = test.builder.finished_path
+        old_marker.touch()
+        self.addCleanup(shutil.rmtree, old_path, ignore_errors=True)
+        self.addCleanup(_unlink_if_present, old_marker)
+        test.rebuild = True
+        next_path = old_path.parent/test.builder.rehash_name(test.builder.name)
+        test_set = TestSet(self.pav_cfg, 'expired_reference', [],
+                           ignore_errors=True)
+        test_set.ready_to_build = [test]
+        with builder._BuildLock(builder._build_reference_lock_path(next_path),
+                                lifetime=-60):
+            test_set.build()
+        self.assertTrue(test.complete)
+        self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+        self.assertNotIn(test, test_set.ready_to_start)
 
     def test_rebuild_references_alternate_working_dir(self):
         """Rebuilt artifacts and references stay in the test's config area."""
@@ -537,7 +633,7 @@ class BuilderTests(PavTestCase):
 
         @contextmanager
         def observe_lock(path, timeout=None):
-            if path == build.with_suffix('.lock'):
+            if path == builder._build_reference_lock_path(build):
                 waiting.set()
             with file_lock(path, timeout=timeout):
                 yield

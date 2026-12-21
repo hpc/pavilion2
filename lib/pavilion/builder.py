@@ -36,6 +36,11 @@ LOGGER = logging.getLogger(__name__)
 _BUILD_LOCK_REFRESH_INTERVAL = 10
 
 
+def _build_reference_lock_path(build_path: Path) -> Path:
+    """Return the short-held lock protecting a build's references."""
+    return build_path.with_suffix('.refs.lock')
+
+
 class _BuildLock(Lock):
     """Never break an expired lock: its builder may still be running."""
 

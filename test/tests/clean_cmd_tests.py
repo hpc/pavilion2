@@ -236,11 +236,18 @@ class CancelCmdTests(PavTestCase):
         tests.mkdir(exist_ok=True)
         live_name = 'd' * 16
         stale_name = 'e' * 16
+        reused_name = 'f' * 16
         live_test = tests/'s12345.1'
         live_test.mkdir()
         self.addCleanup(shutil.rmtree, live_test, ignore_errors=True)
+        reused_test = tests/'s12345.3'
+        reused_test.mkdir()
+        (reused_test/'attributes').write_text(
+            json.dumps({'build_name': 'a' * 16}))
+        self.addCleanup(shutil.rmtree, reused_test, ignore_errors=True)
         for name, test_id in ((live_name, live_test.name),
-                              (stale_name, 's12345.2')):
+                              (stale_name, 's12345.2'),
+                              (reused_name, reused_test.name)):
             (refs/name).mkdir(parents=True)
             (refs/name/test_id).touch()
             (installs/name).mkdir(parents=True)
@@ -255,6 +262,8 @@ class CancelCmdTests(PavTestCase):
         self.assertTrue((installs/live_name).exists())
         self.assertFalse((refs/stale_name).exists())
         self.assertFalse((installs/stale_name).exists())
+        self.assertFalse((refs/reused_name).exists())
+        self.assertFalse((installs/reused_name).exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

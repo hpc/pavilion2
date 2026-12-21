@@ -9,8 +9,9 @@ from flufl.lock import LockError
 
 from pavilion import dir_db
 from pavilion import groups
-from pavilion.builder import TestBuilder, _build_file_lock
-from pavilion.errors import LockfileError
+from pavilion.builder import (TestBuilder, _build_file_lock,
+                              _build_reference_lock_path)
+from pavilion.errors import LockfileError, TestRunError
 from pavilion.test_run import TestAttributes
 
 
@@ -58,7 +59,8 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
     for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
         try:
-            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+            with _build_file_lock(_build_reference_lock_path(path), timeout=0), \
+                    _build_file_lock(path.with_suffix('.lock'), timeout=0):
                 if _has_live_build_references(builds_dir, path.name, tests_dir):
                     continue
                 shutil.rmtree(path.as_posix())
@@ -84,8 +86,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
             build_path = builds_dir/path.name
             try:
-                with _build_file_lock(build_path.with_suffix('.lock'),
-                                      timeout=0):
+                with _build_file_lock(_build_reference_lock_path(build_path),
+                                      timeout=0), \
+                        _build_file_lock(build_path.with_suffix('.lock'),
+                                         timeout=0):
                     if _has_live_build_references(builds_dir, path.name, tests_dir):
                         continue
                     if build_path.exists():
@@ -117,8 +121,9 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
             if not refs.is_dir():
                 continue
             try:
-                with _build_file_lock(builds_dir/(refs.name + '.lock'),
-                                      timeout=0):
+                with _build_file_lock(
+                        _build_reference_lock_path(builds_dir/refs.name),
+                        timeout=0):
                     _has_live_build_references(builds_dir, refs.name, tests_dir)
             except (TimeoutError, LockfileError, FileNotFoundError):
                 continue
@@ -157,7 +162,7 @@ def _filter_unused_builds(used_build_paths: List[Path], build_path: Path) -> boo
 
 def _has_live_build_references(builds_dir: Path, name: str,
                                tests_dir: Path) -> bool:
-    """Check references published under this build's lock; prune stale ones."""
+    """Check references under their reference lock; prune stale ones."""
     refs = builds_dir.parent/'build_refs'/name
     try:
         entries = list(refs.iterdir())
@@ -166,13 +171,24 @@ def _has_live_build_references(builds_dir: Path, name: str,
 
     live = False
     for ref in entries:
-        if (tests_dir/ref.name).is_dir():
-            live = True
-        else:
+        test_path = tests_dir/ref.name
+        if test_path.is_dir():
+            # A missing or unreadable attributes file may indicate an
+            # interrupted publication; retain it until it can be inspected.
+            if not (test_path/TestAttributes.ATTR_FILE_NAME).is_file():
+                live = True
+                continue
             try:
-                ref.unlink()
-            except FileNotFoundError:
-                pass
+                if TestAttributes(test_path).build_name == name:
+                    live = True
+                    continue
+            except (OSError, TestRunError, ValueError):
+                live = True
+                continue
+        try:
+            ref.unlink()
+        except FileNotFoundError:
+            pass
     if not live:
         try:
             refs.rmdir()
@@ -237,7 +253,10 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
         if not path.name.endswith('.log'):
             continue
         try:
-            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+            build_path = build_dir/path.stem
+            with _build_file_lock(_build_reference_lock_path(build_path),
+                                  timeout=0), \
+                    _build_file_lock(path.with_suffix('.lock'), timeout=0):
                 if _has_live_build_references(build_dir, path.stem, tests_dir):
                     continue
                 path.unlink()

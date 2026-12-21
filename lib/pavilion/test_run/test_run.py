@@ -338,11 +338,12 @@ class TestRun(TestAttributes):
         self.saved = True
 
     def _save_build_reference(self) -> None:
-        """Publish a build reference under the corresponding build lock."""
+        """Publish a build reference under its reference lock."""
         build_path = self.builder.path
         refs = build_path.parent.parent/'build_refs'/self.builder.name
         try:
-            with builder._build_file_lock(build_path.with_suffix('.lock')):
+            with builder._build_file_lock(
+                    builder._build_reference_lock_path(build_path)):
                 refs.mkdir(parents=True, exist_ok=True)
                 (refs/str(self.id)).touch()
                 self.save_attributes()

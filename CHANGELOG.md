@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Allowed build references to be published while the same build is running,
+  pruned references belonging to reused test IDs, and handled rebuild
+  reference errors according to the test set's error policy.
 - Prevented expired build locks from causing failed tests to be scheduled.
 - Coordinated cleanup with per-build references without a workspace-wide lock
   or repeated scans of all test runs.
