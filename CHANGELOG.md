@@ -10,8 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Prevented expired build locks from causing failed tests to be scheduled.
-- Kept cleanup's lock renewed during long operations and avoided repeatedly
-  rescanning all test runs while preserving concurrent build references.
+- Coordinated cleanup with per-build references without a workspace-wide lock
+  or repeated scans of all test runs.
+- Kept rebuilt artifacts and references in the test's configured working area.
 - Protected reuse and copying of shared builds from concurrent cleanup.
 - Prevented cleanup from removing build locks and from deleting artifacts while
   their builder holds the shared lock, including builds started after the

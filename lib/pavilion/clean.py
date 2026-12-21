@@ -5,6 +5,8 @@ from functools import partial
 from pathlib import Path
 from typing import List, Tuple
 
+from flufl.lock import LockError
+
 from pavilion import dir_db
 from pavilion import groups
 from pavilion.builder import TestBuilder, _build_file_lock
@@ -51,61 +53,78 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
     count = 0
     msgs = []
-    lock_path = builds_dir.with_suffix('.lock')
-    with _build_file_lock(lock_path):
-        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-        filter_builds = partial(_filter_unused_builds, used_build_paths)
+    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    filter_builds = partial(_filter_unused_builds, used_build_paths)
 
-        for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
+    for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
+        try:
+            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                if _has_live_build_references(builds_dir, path.name, tests_dir):
+                    continue
+                shutil.rmtree(path.as_posix())
+                path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
+        except (TimeoutError, LockfileError):
+            continue
+        except (OSError, LockError) as err:
+            msgs.append("Could not remove build {}: {}"
+                        .format(path, err))
+            continue
+        count += 1
+        if verbose:
+            msgs.append('Removed build {}.'.format(path.name))
+
+    # Spack install trees outlive their corresponding build directories.
+    # Sweep them separately, because a failed build can be moved into a
+    # test run or a completed shared build can be removed before cleanup.
+    spack_installs_dir = builds_dir.parent/'spack_installs'
+    if spack_installs_dir.exists():
+        for path in spack_installs_dir.iterdir():
+            if path.name in used_build_paths or not path.is_dir():
+                continue
+
+            build_path = builds_dir/path.name
             try:
-                with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                with _build_file_lock(build_path.with_suffix('.lock'),
+                                      timeout=0):
+                    if _has_live_build_references(builds_dir, path.name, tests_dir):
+                        continue
+                    if build_path.exists():
+                        shutil.rmtree(build_path.as_posix())
+                        if verbose:
+                            msgs.append('Removed build {}.'
+                                        .format(build_path.name))
+                    try:
+                        build_path.with_suffix(
+                            TestBuilder.FINISHED_SUFFIX).unlink()
+                    except FileNotFoundError:
+                        pass
                     shutil.rmtree(path.as_posix())
-                    path.with_suffix(TestBuilder.FINISHED_SUFFIX).unlink()
             except (TimeoutError, LockfileError):
                 continue
-            except OSError as err:
-                msgs.append("Could not remove build {}: {}"
-                            .format(path, err))
+            except (OSError, LockError) as err:
+                msgs.append("Could not remove build or Spack install "
+                            "tree {}: {}".format(path, err))
                 continue
+
             count += 1
             if verbose:
-                msgs.append('Removed build {}.'.format(path.name))
+                msgs.append('Removed Spack install tree {}.'
+                            .format(path.name))
 
-        # Spack install trees outlive their corresponding build directories.
-        # Sweep them separately, because a failed build can be moved into a
-        # test run or a completed shared build can be removed before cleanup.
-        spack_installs_dir = builds_dir.parent/'spack_installs'
-        if spack_installs_dir.exists():
-            for path in spack_installs_dir.iterdir():
-                if path.name in used_build_paths or not path.is_dir():
-                    continue
-
-                build_path = builds_dir/path.name
-                try:
-                    with _build_file_lock(build_path.with_suffix('.lock'),
-                                          timeout=0):
-                        if build_path.exists():
-                            shutil.rmtree(build_path.as_posix())
-                            if verbose:
-                                msgs.append('Removed build {}.'
-                                            .format(build_path.name))
-                        try:
-                            build_path.with_suffix(
-                                TestBuilder.FINISHED_SUFFIX).unlink()
-                        except FileNotFoundError:
-                            pass
-                        shutil.rmtree(path.as_posix())
-                except (TimeoutError, LockfileError):
-                    continue
-                except OSError as err:
-                    msgs.append("Could not remove build or Spack install "
-                                "tree {}: {}".format(path, err))
-                    continue
-
-                count += 1
-                if verbose:
-                    msgs.append('Removed Spack install tree {}.'
-                                .format(path.name))
+    refs_dir = builds_dir.parent/'build_refs'
+    if refs_dir.exists():
+        for refs in refs_dir.iterdir():
+            if not refs.is_dir():
+                continue
+            try:
+                with _build_file_lock(builds_dir/(refs.name + '.lock'),
+                                      timeout=0):
+                    _has_live_build_references(builds_dir, refs.name, tests_dir)
+            except (TimeoutError, LockfileError, FileNotFoundError):
+                continue
+            except (OSError, LockError) as err:
+                msgs.append("Could not clean build references {}: {}"
+                            .format(refs, err))
 
     return count, msgs
 
@@ -134,6 +153,32 @@ def clean_groups(pav_cfg) -> Tuple[int, List[str]]:
 def _filter_unused_builds(used_build_paths: List[Path], build_path: Path) -> bool:
     """Return whether a build is not used."""
     return build_path.name not in used_build_paths
+
+
+def _has_live_build_references(builds_dir: Path, name: str,
+                               tests_dir: Path) -> bool:
+    """Check references published under this build's lock; prune stale ones."""
+    refs = builds_dir.parent/'build_refs'/name
+    try:
+        entries = list(refs.iterdir())
+    except FileNotFoundError:
+        return False
+
+    live = False
+    for ref in entries:
+        if (tests_dir/ref.name).is_dir():
+            live = True
+        else:
+            try:
+                ref.unlink()
+            except FileNotFoundError:
+                pass
+    if not live:
+        try:
+            refs.rmdir()
+        except FileNotFoundError:
+            pass
+    return live
 
 
 def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:
@@ -178,28 +223,32 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
     """
 
     msgs = []
-    with _build_file_lock(build_dir.with_suffix('.lock')):
-        used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-        for path in build_dir.iterdir():
-            # Not responsible for deleting build hash directories.
-            if path.is_dir():
-                continue
-            # Don't remove anything associated with a used build hash.
-            if path.stem in used_build_paths:
-                continue
+    used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
+    for path in build_dir.iterdir():
+        # Not responsible for deleting build hash directories.
+        if path.is_dir():
+            continue
+        # Don't remove anything associated with a used build hash.
+        if path.stem in used_build_paths:
+            continue
 
-            # Lock files must only be removed by their owner. A snapshot of test
-            # runs cannot establish that a lock is unused.
-            if not path.name.endswith('.log'):
-                continue
-            try:
-                with _build_file_lock(path.with_suffix('.lock'), timeout=0):
-                    path.unlink()
-                    if verbose:
-                        msgs.append("Removed lingering build file {}."
-                                    .format(path.name))
-            except (TimeoutError, LockfileError, FileNotFoundError):
-                continue
+        # Lock files must only be removed by their owner. A snapshot of test
+        # runs cannot establish that a lock is unused.
+        if not path.name.endswith('.log'):
+            continue
+        try:
+            with _build_file_lock(path.with_suffix('.lock'), timeout=0):
+                if _has_live_build_references(build_dir, path.stem, tests_dir):
+                    continue
+                path.unlink()
+                if verbose:
+                    msgs.append("Removed lingering build file {}."
+                                .format(path.name))
+        except (TimeoutError, LockfileError, FileNotFoundError):
+            continue
+        except (OSError, LockError) as err:
+            msgs.append("Could not remove lingering build file {}: {}"
+                        .format(path, err))
 
 
     return msgs

@@ -1,5 +1,4 @@
 import json
-import os
 import shutil
 import threading
 import time
@@ -12,6 +11,14 @@ from pavilion import commands
 from pavilion import plugins
 from pavilion.builder import _build_file_lock
 from pavilion.unittest import PavTestCase
+
+
+def _unlink_if_present(path):
+    """Remove a test artifact if it is still present."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 class CancelCmdTests(PavTestCase):
@@ -132,10 +139,10 @@ class CancelCmdTests(PavTestCase):
         self.addCleanup(shutil.rmtree, build, ignore_errors=True)
         marker = build.with_suffix('.finished')
         marker.touch()
-        self.addCleanup(marker.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, marker)
         log = build.with_suffix('.log')
         log.touch()
-        self.addCleanup(log.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, log)
         install = installs/name
         install.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, install, ignore_errors=True)
@@ -185,7 +192,7 @@ class CancelCmdTests(PavTestCase):
         self.addCleanup(shutil.rmtree, build, ignore_errors=True)
         log = build.with_suffix('.log')
         log.touch()
-        self.addCleanup(log.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, log)
         install = installs/name
         install.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, install, ignore_errors=True)
@@ -197,7 +204,7 @@ class CancelCmdTests(PavTestCase):
             self.addCleanup(shutil.rmtree, orphan, ignore_errors=True)
             orphan_log = builds/(orphan_name + '.log')
             orphan_log.touch()
-            self.addCleanup(orphan_log.unlink, missing_ok=True)
+            self.addCleanup(_unlink_if_present, orphan_log)
 
         with mock.patch.object(clean, '_get_used_build_paths',
                                return_value={name}) as scan:
@@ -209,62 +216,45 @@ class CancelCmdTests(PavTestCase):
         self.assertTrue(install.exists())
         self.assertTrue(log.exists())
 
-    def test_cleanup_lock_renews_during_slow_scan(self):
-        """A second cleanup cannot pass a long-running usage scan."""
+    def test_cleanup_ignores_abandoned_workspace_lock(self):
+        """A stale workspace lock cannot prevent unrelated cleanup."""
         builds = self.working_dir/'builds'
         tests = self.working_dir/'test_runs'
         builds.mkdir(exist_ok=True)
         tests.mkdir(exist_ok=True)
-        scanning = threading.Event()
-        renewed = threading.Event()
-        second_scanning = threading.Event()
-        release = threading.Event()
-        errors = []
-        refresh_lock = builder._BuildLock.refresh
+        with builder._BuildLock(builds.with_suffix('.lock'), lifetime=-60):
+            clean.delete_unused_builds(self.pav_cfg, builds, tests)
+            clean.delete_lingering_build_files(self.pav_cfg, builds, tests)
 
-        def refresh(lock):
-            if not renewed.is_set():
-                os.utime(lock._claimfile, (1, 1))
-            refresh_lock(lock)
-            if lock._claimfile.stat().st_mtime > 1:
-                renewed.set()
+    def test_cleanup_prunes_stale_build_references(self):
+        """Keep live references and remove artifacts with only stale ones."""
+        builds = self.working_dir/'builds'
+        tests = self.working_dir/'test_runs'
+        installs = self.working_dir/'spack_installs'
+        refs = self.working_dir/'build_refs'
+        builds.mkdir(exist_ok=True)
+        tests.mkdir(exist_ok=True)
+        live_name = 'd' * 16
+        stale_name = 'e' * 16
+        live_test = tests/'s12345.1'
+        live_test.mkdir()
+        self.addCleanup(shutil.rmtree, live_test, ignore_errors=True)
+        for name, test_id in ((live_name, live_test.name),
+                              (stale_name, 's12345.2')):
+            (refs/name).mkdir(parents=True)
+            (refs/name/test_id).touch()
+            (installs/name).mkdir(parents=True)
+            self.addCleanup(shutil.rmtree, refs/name, ignore_errors=True)
+            self.addCleanup(shutil.rmtree, installs/name, ignore_errors=True)
 
-        def scan(*args):
-            if threading.current_thread() is first:
-                scanning.set()
-                if not release.wait(15):
-                    raise AssertionError('Cleanup scan was not released')
-            else:
-                second_scanning.set()
-            return set()
+        # Both references appeared after the usage snapshot.
+        with mock.patch.object(clean, '_get_used_build_paths', return_value=set()):
+            clean.delete_unused_builds(self.pav_cfg, builds, tests)
 
-        def run():
-            try:
-                clean.delete_unused_builds(self.pav_cfg, builds, tests)
-            except Exception as err:
-                errors.append(err)
-
-        first = threading.Thread(target=run)
-        second = threading.Thread(target=run)
-        with mock.patch.object(clean, '_get_used_build_paths', side_effect=scan), \
-                mock.patch.object(builder, '_BUILD_LOCK_REFRESH_INTERVAL', 0.01), \
-                mock.patch.object(builder._BuildLock, 'refresh', autospec=True,
-                                  side_effect=refresh):
-            first.start()
-            try:
-                self.assertTrue(scanning.wait(10))
-                self.assertTrue(renewed.wait(10))
-                second.start()
-                self.assertFalse(second_scanning.wait(0.5))
-            finally:
-                release.set()
-                first.join(15)
-                if second.ident is not None:
-                    second.join(15)
-        self.assertFalse(first.is_alive())
-        self.assertFalse(second.is_alive())
-        self.assertTrue(second_scanning.is_set())
-        self.assertEqual(errors, [])
+        self.assertTrue((refs/live_name/live_test.name).exists())
+        self.assertTrue((installs/live_name).exists())
+        self.assertFalse((refs/stale_name).exists())
+        self.assertFalse((installs/stale_name).exists())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

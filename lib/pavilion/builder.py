@@ -24,7 +24,7 @@ import pavilion.config
 import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
-from flufl.lock import Lock
+from flufl.lock import Lock, LockError
 from pavilion.errors import LockfileError, TestBuilderError, TestConfigError
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
@@ -115,6 +115,7 @@ class TestBuilder:
         """
 
         self._pav_cfg = pav_cfg
+        self._working_dir = working_dir
         self._config = config
         self._spack_config = spack_config
         self._script_path = script
@@ -323,7 +324,7 @@ class TestBuilder:
 
         base_hash = self.build_hash
 
-        builds_dir = self._pav_cfg.working_dir/'builds'
+        builds_dir = self._working_dir/'builds'
         name = base_hash
         path = builds_dir/name
 
@@ -345,9 +346,13 @@ class TestBuilder:
         """Rechecks deprecation and updates the build name."""
 
         self.name = self.name_build()
-        self.path = self._pav_cfg.working_dir/'builds'/self.name  # type: Path
-        self.spack_install_path = \
-            self._pav_cfg.working_dir/'spack_installs'/self.name
+        self.path = self._working_dir/'builds'/self.name  # type: Path
+        self.spack_install_path = self._working_dir/'spack_installs'/self.name
+        self.tmp_log_path = self.path.with_suffix('.log')
+        self.log_path = self.path/self.LOG_NAME
+        timeout_file = self._config.get('timeout_file')
+        self._timeout_file = (self.path/timeout_file if timeout_file is not None
+                              else self.tmp_log_path)
         fail_name = 'fail.{}.{}'.format(self.name, time.time())
         self.fail_path = self.path.parent/fail_name
         self.finished_path = self.path.with_suffix(self.FINISHED_SUFFIX)
@@ -538,8 +543,8 @@ class TestBuilder:
 
                 if on_success is not None:
                     return on_success()
-        except LockfileError as err:
-            tracker.error(str(err))
+        except (LockfileError, LockError, OSError) as err:
+            tracker.error("Build lock or preparation failed: {}".format(err))
             if cancel_event is not None:
                 cancel_event.set()
             return False

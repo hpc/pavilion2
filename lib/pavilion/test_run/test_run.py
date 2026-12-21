@@ -18,6 +18,7 @@ import os
 import signal
 from pathlib import Path
 from typing import Any, TextIO, Union, Dict, Optional, List
+from flufl.lock import LockError
 import yc_yaml as yaml
 
 from pavilion.config import PavConfig
@@ -328,13 +329,27 @@ class TestRun(TestAttributes):
         script = self.make_script(script, 'run')
         script.write(self.run_tmpl_path)
 
-        # Publish the build reference atomically with respect to cleanup's
-        # usage snapshot. The build itself uses a separate per-build lock.
-        with builder._build_file_lock(self.working_dir/'builds.lock'):
+        if self.builder is None:
             self.save_attributes()
+        else:
+            self._save_build_reference()
         self.status.set(STATES.CREATED, "Test directory setup complete.")
 
         self.saved = True
+
+    def _save_build_reference(self) -> None:
+        """Publish a build reference under the corresponding build lock."""
+        build_path = self.builder.path
+        refs = build_path.parent.parent/'build_refs'/self.builder.name
+        try:
+            with builder._build_file_lock(build_path.with_suffix('.lock')):
+                refs.mkdir(parents=True, exist_ok=True)
+                (refs/str(self.id)).touch()
+                self.save_attributes()
+        except (errors.LockfileError, LockError, OSError) as err:
+            raise TestRunError(
+                "Could not save build reference for test {}: {}"
+                .format(self.id, err)) from err
 
     def _make_builder(self) -> builder.TestBuilder:
 
@@ -692,8 +707,10 @@ class TestRun(TestAttributes):
             self.id, tracker=tracker, cancel_event=cancel_event,
             on_success=prepare_build)
         if not build_success and not copy_failed:
+            moved_failed_build = False
             try:
                 self.builder.fail_path.rename(self.build_path)
+                moved_failed_build = True
             except FileNotFoundError:
                 # No failed build directory exists if locking or removal
                 # failed before a build could start.
@@ -701,12 +718,13 @@ class TestRun(TestAttributes):
             except OSError as err:
                 tracker.error("Could not move failed build: {}".format(err))
 
-            for file in utils.flat_walk(self.build_path):
-                try:
-                    file.chmod(file.stat().st_mode | 0o220)
-                except FileNotFoundError:
-                    # Builds can have symlinks that point to non-existent files.
-                    pass
+            if moved_failed_build:
+                for file in utils.flat_walk(self.build_path):
+                    try:
+                        file.chmod(file.stat().st_mode | 0o220)
+                    except FileNotFoundError:
+                        # Builds can have symlinks that point to non-existent files.
+                        pass
         self.build_log.symlink_to(self.build_path/'pav_build_log')
 
         if build_success:

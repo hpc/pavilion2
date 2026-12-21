@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from flufl.lock import NotLockedError
 from pavilion import builder, arguments, wget, plugins, commands, extract, clean
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
 from pavilion.errors import LockfileError, TestRunError, TestBuilderError
@@ -22,6 +23,14 @@ from pavilion.series.test_set import TestSet
 from pavilion.status_file import STATES
 from pavilion.test_run import TestAttributes
 from pavilion.unittest import PavTestCase
+
+
+def _unlink_if_present(path):
+    """Remove a test artifact if it is still present."""
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
 class BuilderTests(PavTestCase):
@@ -226,6 +235,55 @@ class BuilderTests(PavTestCase):
         self.assertNotIn(test, test_set.ready_to_start)
         self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
 
+    def test_filesystem_lock_errors_are_not_scheduled(self):
+        """Acquisition and release errors both fail the test-set build."""
+        for during_release in (False, True):
+            with self.subTest(during_release=during_release):
+                cfg = self._quick_test_cfg()
+                cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+                test = self._quick_test(cfg, build=False, finalize=False)
+                test_set = TestSet(self.pav_cfg, 'io_failure', [],
+                                   ignore_errors=True)
+                test_set.ready_to_build = [test]
+
+                @contextmanager
+                def failed_lock(path):
+                    if not during_release:
+                        raise PermissionError('cannot create lock')
+                    yield
+                    raise NotLockedError('lock lost')
+
+                def rebuild(path, cancel_event, test_id, tracker):
+                    path.mkdir()
+                    return True
+
+                self.addCleanup(shutil.rmtree, test.builder.path,
+                                ignore_errors=True)
+                self.addCleanup(_unlink_if_present, test.builder.finished_path)
+                with mock.patch.object(builder, '_build_file_lock', failed_lock), \
+                        mock.patch.object(test.builder, '_build',
+                                          side_effect=rebuild):
+                    test_set.build()
+                self.assertNotIn(test, test_set.ready_to_start)
+                self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+
+    def test_unrelated_build_reference_does_not_wait(self):
+        """An unrelated or abandoned lock must not block saving a test."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        first = self._quick_test(cfg, build=False, finalize=False)
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        runs = []
+        thread = threading.Thread(target=lambda: runs.append(
+            self._quick_test(cfg, build=False, finalize=False)))
+        with builder._BuildLock(self.working_dir/'builds.lock', lifetime=-60), \
+                builder._build_file_lock(first.builder.path.with_suffix('.lock')):
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(runs), 1)
+        self.assertNotEqual(runs[0].builder.name, first.builder.name)
+
     def test_rebuild_publishes_new_build_name(self):
         """Rebuilding persists the renamed build reference before use."""
         cfg = self._quick_test_cfg()
@@ -236,7 +294,7 @@ class BuilderTests(PavTestCase):
         old_marker = test.builder.finished_path
         old_marker.touch()
         self.addCleanup(shutil.rmtree, old_path, ignore_errors=True)
-        self.addCleanup(old_marker.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, old_marker)
         test.rebuild = True
         test_set = TestSet(self.pav_cfg, 'rebuild_reference', [],
                            ignore_errors=True)
@@ -250,10 +308,45 @@ class BuilderTests(PavTestCase):
             test_set.build()
 
         self.addCleanup(shutil.rmtree, test.builder.path, ignore_errors=True)
-        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, test.builder.finished_path)
         self.assertNotEqual(test.builder.path, old_path)
         self.assertEqual(TestAttributes(test.path).build_name, test.builder.name)
+        refs = self.working_dir/'build_refs'
+        self.assertFalse((refs/old_path.name/str(test.id)).exists())
+        self.assertTrue((refs/test.builder.name/str(test.id)).exists())
         self.assertIn(test, test_set.ready_to_start)
+
+    def test_rebuild_references_alternate_working_dir(self):
+        """Rebuilt artifacts and references stay in the test's config area."""
+        with tempfile.TemporaryDirectory() as tmp:
+            working_dir = Path(tmp)
+            (working_dir/'builds').mkdir()
+            (working_dir/'test_runs').mkdir()
+            cfg = self._quick_test_cfg()
+            cfg['working_dir'] = str(working_dir)
+            cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+            test = self._quick_test(cfg, build=False, finalize=False)
+            old_path = test.builder.path
+            old_path.mkdir()
+            test.builder.finished_path.touch()
+            test.rebuild = True
+            test_set = TestSet(self.pav_cfg, 'alternate_rebuild', [],
+                               ignore_errors=True)
+            test_set.ready_to_build = [test]
+
+            def rebuild(path, cancel_event, test_id, tracker):
+                path.mkdir()
+                return True
+
+            with mock.patch.object(test.builder, '_build', side_effect=rebuild):
+                test_set.build()
+
+            self.assertEqual(test.builder.path.parent, working_dir/'builds')
+            self.assertEqual(test.builder.tmp_log_path,
+                             test.builder.path.with_suffix('.log'))
+            self.assertTrue((working_dir/'build_refs'/test.builder.name /
+                             str(test.id)).exists())
+            self.assertIn(test, test_set.ready_to_start)
 
     def test_cleanup_during_reused_build_copy(self):
         """Cleanup cannot remove a finished build while it is copied."""
@@ -269,7 +362,7 @@ class BuilderTests(PavTestCase):
         install.mkdir(parents=True)
         self.addCleanup(shutil.rmtree, install, ignore_errors=True)
         self.addCleanup(shutil.rmtree, build, ignore_errors=True)
-        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, test.builder.finished_path)
 
         copying = threading.Event()
         release = threading.Event()
@@ -289,7 +382,9 @@ class BuilderTests(PavTestCase):
         with mock.patch.object(test.builder, 'copy_build',
                                side_effect=wait_then_copy), \
                 mock.patch.object(clean, '_get_used_build_paths',
-                                  return_value=set()):
+                                  return_value=set()), \
+                mock.patch.object(clean, '_has_live_build_references',
+                                  return_value=False):
             thread.start()
             try:
                 self.assertTrue(copying.wait(10))
@@ -316,7 +411,7 @@ class BuilderTests(PavTestCase):
         test.builder.path.mkdir()
         test.builder.finished_path.touch()
         self.addCleanup(shutil.rmtree, test.builder.path, ignore_errors=True)
-        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, test.builder.finished_path)
 
         with mock.patch.object(test.builder, 'copy_build',
                                side_effect=TestBuilderError('copy failed')):
@@ -337,7 +432,7 @@ class BuilderTests(PavTestCase):
         (build/'payload').write_text('old')
         test.builder.finished_path.touch()
         self.addCleanup(shutil.rmtree, build, ignore_errors=True)
-        self.addCleanup(test.builder.finished_path.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, test.builder.finished_path)
         waiting = threading.Event()
         results = []
         file_lock = builder._build_file_lock
@@ -371,8 +466,8 @@ class BuilderTests(PavTestCase):
         self.assertEqual(results, [True])
         self.assertEqual((test.build_path/'payload').read_text(), 'rebuilt')
 
-    def test_cleanup_blocks_new_build_reference(self):
-        """A run saved after the snapshot waits until cleanup finishes."""
+    def test_cleanup_preserves_new_build_reference(self):
+        """A run saved after cleanup's snapshot protects its build."""
         cfg = self._quick_test_cfg()
         cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
         cfg['build']['copy_files'] = ['payload']
@@ -386,19 +481,10 @@ class BuilderTests(PavTestCase):
         shutil.rmtree(old_test.path)
         self.addCleanup(shutil.rmtree, build, ignore_errors=True)
         self.addCleanup(shutil.rmtree, install, ignore_errors=True)
-        self.addCleanup(old_test.builder.finished_path.unlink, missing_ok=True)
+        self.addCleanup(_unlink_if_present, old_test.builder.finished_path)
 
-        publishing = threading.Event()
         runs = []
-        file_lock = builder._build_file_lock
         scan = clean._get_used_build_paths
-
-        @contextmanager
-        def observe_lock(path, timeout=None):
-            if path.name == 'builds.lock':
-                publishing.set()
-            with file_lock(path, timeout=timeout):
-                yield
 
         def make_run():
             runs.append(self._quick_test(cfg, build=False, finalize=False))
@@ -408,14 +494,67 @@ class BuilderTests(PavTestCase):
         def scan_then_start(*args):
             used = scan(*args)
             thread.start()
-            self.assertTrue(publishing.wait(10))
-            self.assertEqual(runs, [])
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(len(runs), 1)
             return used
 
         try:
+            with mock.patch.object(clean, '_get_used_build_paths',
+                                   side_effect=scan_then_start):
+                clean.delete_unused_builds(
+                    self.pav_cfg, build.parent, self.working_dir/'test_runs')
+        finally:
+            if thread.ident is not None:
+                thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(runs), 1)
+        self.assertTrue(build.exists())
+        self.assertTrue(old_test.builder.finished_path.exists())
+        self.assertTrue(runs[0].build())
+        self.assertEqual((runs[0].build_path/'payload').read_text(), 'old')
+
+    def test_cleanup_finishes_before_reference_publication(self):
+        """A publisher waiting on cleanup rebuilds the removed build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        cfg['build']['copy_files'] = ['payload']
+        old_test = self._quick_test(cfg, build=False, finalize=False)
+        build = old_test.builder.path
+        build.mkdir()
+        (build/'payload').write_text('old')
+        old_test.builder.finished_path.touch()
+        install = self.working_dir/'spack_installs'/old_test.builder.name
+        install.mkdir(parents=True)
+        shutil.rmtree(old_test.path)
+        self.addCleanup(shutil.rmtree, build, ignore_errors=True)
+        self.addCleanup(shutil.rmtree, install, ignore_errors=True)
+        self.addCleanup(_unlink_if_present, old_test.builder.finished_path)
+        waiting = threading.Event()
+        runs = []
+        file_lock = builder._build_file_lock
+        check_refs = clean._has_live_build_references
+
+        @contextmanager
+        def observe_lock(path, timeout=None):
+            if path == build.with_suffix('.lock'):
+                waiting.set()
+            with file_lock(path, timeout=timeout):
+                yield
+
+        thread = threading.Thread(target=lambda: runs.append(
+            self._quick_test(cfg, build=False, finalize=False)))
+
+        def start_publisher(builds_dir, name, tests_dir):
+            if name == build.name and thread.ident is None:
+                thread.start()
+                self.assertTrue(waiting.wait(10))
+            return check_refs(builds_dir, name, tests_dir)
+
+        try:
             with mock.patch.object(builder, '_build_file_lock', observe_lock), \
-                    mock.patch.object(clean, '_get_used_build_paths',
-                                      side_effect=scan_then_start):
+                    mock.patch.object(clean, '_has_live_build_references',
+                                      side_effect=start_publisher):
                 clean.delete_unused_builds(
                     self.pav_cfg, build.parent, self.working_dir/'test_runs')
         finally:
@@ -424,7 +563,6 @@ class BuilderTests(PavTestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(len(runs), 1)
         self.assertFalse(build.exists())
-        self.assertFalse(old_test.builder.finished_path.exists())
 
         def rebuild(path, cancel_event, test_id, tracker):
             path.mkdir()

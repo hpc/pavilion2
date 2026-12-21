@@ -12,7 +12,6 @@ from typing import List, Dict, TextIO, Union, Set, Iterator, Tuple, Optional
 
 import pavilion.errors
 from pavilion import output, result, schedulers, cancel_utils
-from pavilion.builder import _build_file_lock
 from pavilion.build_tracker import MultiBuildTracker
 from pavilion.errors import TestRunError, TestConfigError, TestSetError, ResultError
 from pavilion.resolver import TestConfigResolver
@@ -401,16 +400,21 @@ class TestSet:
         # non-local builds can't tell what was built fresh either on a
         # front-end or by other tests rebuilding on nodes.
         for test in local_builds + remote_builds:
-            if test.rebuild:
-                with _build_file_lock(test.working_dir/'builds.lock'):
-                    if not test.builder.exists():
-                        continue
-                    if test.builder.name not in deprecated_builds:
-                        deprecated_builds.add(test.builder.name)
-                        test.builder.deprecate()
-                    test.builder.rename_build()
-                    test.build_name = test.builder.name
-                    test.save_attributes()
+            if test.rebuild and test.builder.exists():
+                old_name = test.builder.name
+                old_working_dir = test.builder.path.parent.parent
+                if old_name not in deprecated_builds:
+                    deprecated_builds.add(old_name)
+                    test.builder.deprecate()
+                test.builder.rename_build()
+                test.build_name = test.builder.name
+                test._save_build_reference()
+                if old_name != test.builder.name:
+                    old_ref = old_working_dir/'build_refs'/old_name/str(test.id)
+                    try:
+                        old_ref.unlink()
+                    except FileNotFoundError:
+                        pass
 
         build_names = set([test.builder.name for test in local_builds])
         if self.ignore_errors:
