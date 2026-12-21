@@ -9,46 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Keep build-lock handling in Pavilion while using the bundled flufl.lock
-  library unchanged.
-- Retain unverifiable build-lock claims and remove unlinked claims when the
-  initial touch fails.
-- Release a newly linked build lock if its initial refresh fails.
-
-- Remove unused ordinary builds and handle overlapping deletion of staged
-  artifacts by concurrent cleanups.
-
-- Preserve imports from the launch directory and resume reference pruning
-  after a contested batch.
-
-- Prune stale build references in small lock-protected batches, and ensure
-  the launcher loads bundled libraries before packages in the working directory.
-
-- Report lock renewal startup failures, avoid long reference sweeps for live
-  builds, and load bundled libraries before entries in ``PYTHONPATH``.
-- Report filesystem timeouts as build errors, accurately report failed staged
-  cleanup, and honor cancellation during build setup and publication.
-- Fail builds when the finished marker cannot be written or an unfinished
-  build cannot be removed, and honor cancellation while waiting for locks.
-- Release build and reference locks before deleting staged cleanup artifacts,
-  allowing new tests to proceed during large Spack deletions.
-- Allowed build references to be published while the same build is running,
-  pruned references belonging to reused test IDs, and handled rebuild
-  reference errors according to the test set's error policy.
-- Prevented expired build locks from causing failed tests to be scheduled.
-- Coordinated cleanup with per-build references without a workspace-wide lock
-  or repeated scans of all test runs.
-- Kept rebuilt artifacts and references in the test's configured working area.
-- Protected reuse and copying of shared builds from concurrent cleanup.
-- Prevented cleanup from removing build locks and from deleting artifacts while
-  their builder holds the shared lock, including builds started after the
-  cleanup scan.
-- Prevented an expired build lock from being broken while its owner may still
-  be building, including when lock renewal fails. If an owner has stopped and
-  left an expired lock behind, an administrator must verify that it is no
-  longer in use before removing the lock and its associated claim file.
-- Prevented concurrent Pavilion processes from deleting or rebuilding the same
-  unfinished build while another process is still using it.
+- Prevented concurrent builds and `pav clean` from deleting or replacing active
+  or reused builds, including while a build is being copied. Build locks are
+  renewed while held and are not automatically broken on expiry; an
+  administrator must verify that the owner has stopped before removing an
+  expired lock and its claim file.
+- Removed unused build directories and their associated Spack install trees.
+- Kept rebuilt tests' build files in their configured working directory.
+- Reported build failures when an unfinished build cannot be removed or a
+  completion marker cannot be written, and improved cancellation while waiting
+  for a build lock.
+- Fixed Spack 1.0 test builds so copied run environments can load packages
+  after their shared build has been removed.
+- Fixed Python 3.14 compatibility for archive extraction, file logging,
+  symlink resolution, and parallel result parsing.
+- Ensured Pavilion loads its bundled libraries before conflicting packages on
+  the Python path.
 
 ## [2.6.2] - 2026-08-25
 
@@ -59,22 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed Spack 1.0 test builds so copied run environments can load packages
-  after their shared build has been removed.
 - Fixed a race condition which caused result loggers to sometimes read tests' result files before
   they had been fully written, resulting in `null` results and missing keys in the result log.
-- Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
-  to run after extracting source archives.
-- Preserved restrictive directory permissions when extracting build archives
-  on Python 3.14 while retaining the tar data filter's safety checks.
-- Fixed concurrent series ID counter testing on Python 3.14, whose default
-  multiprocessing start method requires pickleable worker functions.
-- Fixed file logging on Python 3.14, whose handler implementation requires
-  an in-process lock in addition to Pavilion's cross-process file lock.
-- Fixed parallel result parsing in threaded runs using spawned workers that
-  initialize configured plugins without inheriting locks from the parent.
-- Fixed resolved directory copying on Python 3.14, which reports circular
-  symlinks as self-resolving paths instead of raising an exception.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when
