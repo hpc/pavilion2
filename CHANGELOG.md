@@ -9,22 +9,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Prevented concurrent builds and `pav clean` from deleting or replacing active
-  or reused builds, including while a build is being copied. Build locks are
+- Prevented concurrent Pavilion processes from removing or replacing the same
+  unfinished build while another process is building it. Build locks are
   renewed while held and are not automatically broken on expiry; an
   administrator must verify that the owner has stopped before removing an
   expired lock and its claim file.
-- Removed unused build directories and their associated Spack install trees.
-- Kept rebuilt tests' build files in their configured working directory.
-- Reported build failures when an unfinished build cannot be removed or a
-  completion marker cannot be written, and improved cancellation while waiting
-  for a build lock.
+- Prevented `pav clean` from removing an active build or its lock, including
+  when a test starts after cleanup scans the working directory. Reused builds
+  are also protected while they are copied into test run directories.
+- Fixed `pav clean` leaving unused build directories behind when their names
+  were not recognized as test IDs, and removed their associated Spack install
+  trees when they are no longer needed.
+- Kept rebuilt tests' build files and Spack installs in their configured
+  working directory when multiple configuration directories are in use.
+- Reported a build failure when an unfinished build cannot be removed or its
+  completion marker cannot be written, rather than treating the build as
+  successful. Builds waiting for a lock also respond to cancellation.
 - Fixed Spack 1.0 test builds so copied run environments can load packages
-  after their shared build has been removed.
-- Fixed Python 3.14 compatibility for archive extraction, file logging,
-  symlink resolution, and parallel result parsing.
+  after their shared build directory has been removed.
+- Fixed Python 3.14 tar extraction to retain directory permissions while
+  applying safety checks, and fixed `pav isolate` handling of circular
+  symlinks when copying test runs.
+- Fixed Python 3.14 file logging by retaining the in-process lock expected by
+  the logging handler.
+- Fixed Python 3.14 parallel result parsing by initializing configured result
+  parser plugins in worker processes.
 - Ensured Pavilion loads its bundled libraries before conflicting packages on
-  the Python path.
+  the Python path, while retaining imports from the launch directory.
 
 ## [2.6.2] - 2026-08-25
 
