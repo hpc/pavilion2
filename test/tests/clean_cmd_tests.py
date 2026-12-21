@@ -106,8 +106,7 @@ class CancelCmdTests(PavTestCase):
         (retained_test_dir/'attributes').write_text(
             json.dumps({'build_name': used_install.name}))
 
-        # This is a normal build hash. dir_db skips it because it is not a
-        # test ID, so the Spack install sweep must remove its cached build.
+        # A normal build and its Spack install are removed together.
         unused_build = builds_dir/'0123456789abcdef'
         unused_build.mkdir()
         unused_build.with_suffix('.finished').touch()
@@ -130,6 +129,29 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(unused_install.exists())
         self.assertFalse(missing_marker.exists())
         self.assertFalse(orphan_install.exists())
+
+    def test_clean_unused_build_without_spack(self):
+        """Select ordinary build hashes and leave unrelated directories."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            build = builds/'a123456789abcdef'
+            build.mkdir()
+            (build/'payload').touch()
+            marker = build.with_suffix('.finished')
+            marker.touch()
+            unrelated = builds/'other-data'
+            unrelated.mkdir()
+
+            count, msgs = clean.delete_unused_builds(
+                {'max_threads': 1}, builds, tests)
+            self.assertEqual((count, msgs), (1, []))
+            self.assertFalse(build.exists())
+            self.assertFalse(marker.exists())
+            self.assertTrue(unrelated.exists())
 
     def test_clean_skips_build_started_after_scan(self):
         """A stale scan must not let cleanup remove an active build's files."""
@@ -446,6 +468,30 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(errors, [])
         self.assertTrue((install/'new').exists())
+
+    def test_cleanup_handles_concurrent_staged_deletion(self):
+        """A missing child during traversal does not cause a false error."""
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)/'staged'
+            staged.mkdir()
+            (staged/'payload').touch()
+            unlink = clean.os.unlink
+            removed = []
+
+            def concurrently_removed(path, *args, **kwargs):
+                if path == 'payload' and not removed:
+                    removed.append(path)
+                    unlink(path, *args, **kwargs)
+                    raise FileNotFoundError(errno.ENOENT, 'already removed')
+                return unlink(path, *args, **kwargs)
+
+            msgs = []
+            with mock.patch.object(clean.os, 'unlink',
+                                   side_effect=concurrently_removed):
+                self.assertTrue(clean._remove_staged([staged], msgs))
+            self.assertEqual(removed, ['payload'])
+            self.assertEqual(msgs, [])
+            self.assertFalse(staged.exists())
 
     def test_cleanup_recovers_abandoned_staged_artifacts(self):
         """Do not sweep a staging operation that still holds its locks."""

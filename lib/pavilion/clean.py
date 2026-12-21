@@ -4,7 +4,6 @@ import os
 import shutil
 import uuid
 from bisect import bisect_right
-from functools import partial
 from pathlib import Path
 from typing import List, Tuple
 
@@ -12,10 +11,12 @@ from flufl.lock import LockError, LockTimeoutError
 
 from pavilion import dir_db
 from pavilion import groups
+from pavilion import utils
 from pavilion.builder import (TestBuilder, _build_file_lock,
                               _build_reference_lock_path)
 from pavilion.errors import LockfileError, TestRunError
 from pavilion.test_run import TestAttributes
+from pavilion.test_ids import TestID
 
 _STAGING_PREFIX = '.pav-clean-'
 _REFERENCE_SWEEP_BATCH_SIZE = 32
@@ -57,19 +58,26 @@ def _stage_build_artifacts(build_path: Path, spack_path: Path = None):
 
 
 def _remove_staged(paths, msgs) -> bool:
-    """Remove staged artifacts without holding build or reference locks."""
+    """Remove staged artifacts safely alongside another cleaner."""
+    def ignore_missing(_function, _path, exc_info):
+        # Another cleaner may have removed this child since it was scanned.
+        if not isinstance(exc_info[1], FileNotFoundError):
+            raise exc_info[1]
+
     removed = True
     for path in paths:
         try:
             if path.is_dir() and not path.is_symlink():
-                shutil.rmtree(path.as_posix())
+                shutil.rmtree(path.as_posix(), onerror=ignore_missing)
             else:
                 path.unlink()
+            # An ignored missing entry is success only when the root is gone.
+            if path.exists() or path.is_symlink():
+                raise OSError("staged artifact remains after removal")
         except FileNotFoundError as err:
             try:
                 path.lstat()
             except FileNotFoundError:
-                # Another cleanup removed the whole staged artifact.
                 continue
             except OSError as stat_err:
                 msgs.append("Could not inspect staged build artifact {}: {}"
@@ -160,9 +168,14 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     _remove_abandoned_staged(builds_dir, builds_dir, msgs)
     _remove_abandoned_staged(spack_installs_dir, builds_dir, msgs)
     used_build_paths = _get_used_build_paths(pav_cfg, tests_dir)
-    filter_builds = partial(_filter_unused_builds, used_build_paths)
 
-    for path in dir_db.select(pav_cfg, builds_dir, filter_builds)[0]:
+    for path in builds_dir.iterdir():
+        # Build hashes are shorter than test IDs. Keep selecting legacy
+        # test-ID-shaped build names as well.
+        if (not path.is_dir() or path.name in used_build_paths or
+                not (utils.is_hash(path.name, TestBuilder.BUILD_HASH_BYTES * 2)
+                     or TestID.is_valid_id(path.name))):
+            continue
         try:
             with _build_file_lock(_build_reference_lock_path(path), timeout=0), \
                     _build_file_lock(path.with_suffix('.lock'), timeout=0):
@@ -170,7 +183,8 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                     continue
                 if _has_live_build_references(builds_dir, path.name, tests_dir):
                     continue
-                staged = _stage_build_artifacts(path)
+                staged = _stage_build_artifacts(
+                    path, spack_installs_dir/path.name)
         except (LockTimeoutError, LockfileError):
             continue
         except (OSError, LockError) as err:
@@ -255,11 +269,6 @@ def clean_groups(pav_cfg) -> Tuple[int, List[str]]:
             deleted += 1
 
     return deleted, msgs
-
-
-def _filter_unused_builds(used_build_paths: List[Path], build_path: Path) -> bool:
-    """Return whether a build is not used."""
-    return build_path.name not in used_build_paths
 
 
 def _has_live_build_references(builds_dir: Path, name: str,

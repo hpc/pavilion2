@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Remove unused ordinary builds and handle overlapping deletion of staged
+  artifacts by concurrent cleanups.
+
 - Preserve imports from the launch directory and resume reference pruning
   after a contested batch.
 
