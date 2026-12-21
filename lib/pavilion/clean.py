@@ -3,6 +3,7 @@ import errno
 import os
 import shutil
 import uuid
+from bisect import bisect_right
 from functools import partial
 from pathlib import Path
 from typing import List, Tuple
@@ -279,6 +280,7 @@ def _has_live_build_references(builds_dir: Path, name: str,
             refs.rmdir()
         except FileNotFoundError:
             pass
+        _remove_reference_cursor(builds_dir, name)
     return live
 
 
@@ -301,26 +303,55 @@ def _reference_is_live(ref: Path, name: str, tests_dir: Path) -> bool:
     return False
 
 
+def _reference_cursor_path(builds_dir: Path, name: str) -> Path:
+    """Return the sweep cursor protected by the build's reference lock."""
+    return builds_dir/(name + '.refs.cursor')
+
+
+def _remove_reference_cursor(builds_dir: Path, name: str) -> None:
+    """Discard the sweep cursor when the reference directory is gone."""
+    try:
+        _reference_cursor_path(builds_dir, name).unlink()
+    except FileNotFoundError:
+        pass
+
+
 def _prune_build_references(builds_dir: Path, refs: Path,
                             tests_dir: Path) -> None:
-    """Prune a snapshot in small batches, releasing the publication lock."""
-    # Enumeration is outside the lock. Each entry is revalidated under the
-    # lock, so concurrent publication and removal remain safe.
-    entries = list(refs.iterdir())
+    """Prune references in batches, recording progress under their lock."""
+    # Enumeration is outside the lock. Revalidate each entry under the lock.
+    entries = sorted(ref.name for ref in refs.iterdir())
     lock_path = _build_reference_lock_path(builds_dir/refs.name)
-    for offset in range(0, len(entries), _REFERENCE_SWEEP_BATCH_SIZE):
+    cursor_path = _reference_cursor_path(builds_dir, refs.name)
+    offset = 0
+    ordered = None
+    while offset < len(entries):
         with _build_file_lock(lock_path, timeout=0):
-            for ref in entries[offset:offset + _REFERENCE_SWEEP_BATCH_SIZE]:
-                _reference_is_live(ref, refs.name, tests_dir)
+            if not refs.is_dir():
+                return
+            if ordered is None:
+                try:
+                    cursor = cursor_path.read_text()
+                except FileNotFoundError:
+                    cursor = ''
+                start = bisect_right(entries, cursor)
+                ordered = entries[start:] + entries[:start]
+            batch = ordered[offset:offset + _REFERENCE_SWEEP_BATCH_SIZE]
+            for name in batch:
+                _reference_is_live(refs/name, refs.name, tests_dir)
+            cursor_path.write_text(batch[-1])
+            offset += len(batch)
     # Publishers hold the same lock while creating references.
     with _build_file_lock(lock_path, timeout=0):
         try:
             refs.rmdir()
         except FileNotFoundError:
-            pass
+            _remove_reference_cursor(builds_dir, refs.name)
         except OSError as err:
             if err.errno not in (errno.ENOTEMPTY, errno.EEXIST):
                 raise
+        else:
+            _remove_reference_cursor(builds_dir, refs.name)
 
 
 def _get_used_build_paths(pav_cfg, tests_dir: Path) -> set:

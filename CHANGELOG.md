@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Preserve imports from the launch directory and resume reference pruning
+  after a contested batch.
+
 - Prune stale build references in small lock-protected batches, and ensure
   the launcher loads bundled libraries before packages in the working directory.
 

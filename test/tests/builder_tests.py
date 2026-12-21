@@ -331,6 +331,44 @@ class BuilderTests(PavTestCase):
                 universal_newlines=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_launcher_loads_plugin_helper_from_cwd(self):
+        """Plugins can import helpers from the launch directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root/'config'
+            plugins_dir = config/'plugins'/'result_logger'
+            plugins_dir.mkdir(parents=True)
+            work = root/'work'
+            work.mkdir()
+            cwd = root/'cwd'
+            cwd.mkdir()
+            (config/'pavilion.yaml').write_text(
+                'working_dir: {}\nconfig_dirs:\n  - {}\n'
+                .format(work, config))
+            (cwd/'pav_local_helper.py').write_text(
+                'from pathlib import Path\n'
+                'Path("plugin-imported").touch()\n')
+            (plugins_dir/'local.yapsy-plugin').write_text(
+                '[Core]\nName = local\nModule = local\n')
+            (plugins_dir/'local.py').write_text(
+                'import pav_local_helper\n'
+                'from pavilion.result_logging import ResultLoggerPlugin\n'
+                'class Local(ResultLoggerPlugin):\n'
+                '    def __init__(self):\n'
+                '        super().__init__(name="local", description="local")\n'
+                '    def validate_config(self, config):\n'
+                '        pass\n'
+                '    def _make_logger(self, *args, **kwargs):\n'
+                '        pass\n')
+            env = dict(os.environ, PAV_CONFIG_DIR=str(config))
+            env.pop('PYTHONPATH', None)
+            result = subprocess.run(
+                [str(self.PAV_ROOT_DIR/'bin'/'pav'), 'show', 'config'],
+                env=env, cwd=str(cwd), stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, universal_newlines=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((cwd/'plugin-imported').exists())
+
     def test_filesystem_timeout_is_not_retried(self):
         """An OS timeout must fail rather than masquerade as contention."""
         cfg = self._quick_test_cfg()

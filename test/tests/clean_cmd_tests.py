@@ -283,6 +283,48 @@ class CancelCmdTests(PavTestCase):
             clean.delete_unused_builds({'max_threads': 1}, builds, tests)
             self.assertFalse(refs.exists())
 
+    def test_reference_sweep_resumes_after_contention(self):
+        """A busy later batch does not repeatedly restart at live entries."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            builds.mkdir()
+            tests = root/'test_runs'
+            tests.mkdir()
+            name = 'a' * 16
+            refs = root/'build_refs'/name
+            refs.mkdir(parents=True)
+            live = tests/'s1.1'
+            live.mkdir()
+            (live/'attributes').write_text(json.dumps({'build_name': name}))
+            (refs/'s1.1').touch()
+            (refs/'s1.2').touch()
+            lock = clean._build_file_lock
+
+            for attempt in range(2):
+                calls = []
+
+                @contextmanager
+                def contention(path, **kwargs):
+                    calls.append(path)
+                    if len(calls) == 2:
+                        raise clean.LockTimeoutError('busy')
+                    with lock(path, **kwargs) as held:
+                        yield held
+
+                with mock.patch.object(clean, '_REFERENCE_SWEEP_BATCH_SIZE', 1), \
+                        mock.patch.object(clean, '_build_file_lock', contention):
+                    clean.delete_unused_builds({'max_threads': 1}, builds, tests)
+                if attempt == 0:
+                    self.assertTrue((refs/'s1.2').exists())
+            self.assertFalse((refs/'s1.2').exists())
+            self.assertTrue((refs/'s1.1').exists())
+
+            shutil.rmtree(live)
+            clean.delete_unused_builds({'max_threads': 1}, builds, tests)
+            self.assertFalse(refs.exists())
+            self.assertFalse(clean._reference_cursor_path(builds, name).exists())
+
     def test_cleanup_reports_renewal_thread_start_failure(self):
         """Failure to start renewal is reported, not treated as contention."""
         with tempfile.TemporaryDirectory() as tmp:
