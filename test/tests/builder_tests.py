@@ -190,27 +190,59 @@ class BuilderTests(PavTestCase):
 
     def test_lock_refresh_failure_keeps_unverifiable_lock(self):
         """Keep both links if ownership cannot be checked safely."""
+        for check_error in (PermissionError('cannot verify'),
+                            FileNotFoundError('cannot verify')):
+            with self.subTest(error=type(check_error).__name__), \
+                    tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)/'build.lock'
+                touch = builder._BuildLock._touch
+                calls = []
+
+                def fail_after_link(lock, *args, **kwargs):
+                    calls.append(lock._claimfile)
+                    if len(calls) == 2:
+                        raise OSError(errno.EIO, 'refresh failed')
+                    return touch(lock, *args, **kwargs)
+
+                with mock.patch.object(builder._BuildLock, '_touch',
+                                       autospec=True,
+                                       side_effect=fail_after_link), \
+                        mock.patch('os.path.samefile', side_effect=check_error):
+                    with self.assertRaisesRegex(type(check_error),
+                                                'cannot verify'):
+                        with builder._build_file_lock(path):
+                            self.fail('Lock acquisition should fail')
+                self.assertTrue(path.exists())
+                self.assertTrue(calls[0].exists())
+                self.assertTrue(os.path.samefile(path, calls[0]))
+
+    def test_initial_lock_touch_failure_removes_unlinked_claim(self):
+        """Failed first touches do not accumulate orphan claim files."""
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)/'build.lock'
-            touch = builder._BuildLock._touch
-            calls = []
-
-            def fail_after_link(lock, *args, **kwargs):
-                calls.append(lock._claimfile)
-                if len(calls) == 2:
-                    raise OSError(errno.EIO, 'refresh failed')
-                return touch(lock, *args, **kwargs)
-
             with mock.patch.object(builder._BuildLock, '_touch',
-                                   autospec=True, side_effect=fail_after_link), \
-                    mock.patch('os.path.samefile',
-                               side_effect=PermissionError('cannot verify')):
-                with self.assertRaisesRegex(PermissionError, 'cannot verify'):
-                    with builder._build_file_lock(path):
-                        self.fail('Lock acquisition should fail')
-            self.assertTrue(path.exists())
-            self.assertTrue(calls[0].exists())
-            self.assertTrue(os.path.samefile(path, calls[0]))
+                                   side_effect=OSError(errno.EIO,
+                                                       'touch failed')):
+                for _ in range(3):
+                    with self.assertRaisesRegex(OSError, 'touch failed'):
+                        with builder._build_file_lock(path):
+                            self.fail('Lock acquisition should fail')
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+            with builder._build_file_lock(path, timeout=0):
+                self.assertTrue(path.exists())
+
+    def test_initial_lock_touch_failure_retains_active_claim(self):
+        """A repeated acquisition failure must not unlink an active claim."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            owner = builder._BuildLock(path)
+            with owner:
+                with mock.patch.object(builder._BuildLock, '_touch',
+                                       side_effect=OSError(errno.EIO,
+                                                           'touch failed')):
+                    with self.assertRaisesRegex(OSError, 'touch failed'):
+                        owner.lock()
+                self.assertTrue(os.path.samefile(path, owner._claimfile))
 
     def test_expired_build_lock_is_not_broken(self):
         """An expired lease must not allow another builder to proceed."""

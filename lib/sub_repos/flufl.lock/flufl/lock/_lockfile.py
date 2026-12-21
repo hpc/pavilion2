@@ -9,6 +9,7 @@
 # - Replaced custom `TimeOutError` with native Python `TimeoutError` (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Distinguish lock contention timeouts from filesystem timeouts (2026)
 # - Allow lock types to handle a failed initial refresh after linking (2026)
+# - Remove unlinked claims when their initial touch fails (2026)
 #
 # Original license text is included in LICENSE file.
 
@@ -347,7 +348,17 @@ class Lock:
         # I'm nervous about ignoring it.  It seems to be a very rare
         # occurrence, only happens from cron, and has only(?) been observed on
         # Solaris 2.6.
-        self._touch()
+        try:
+            self._touch()
+        except BaseException:
+            # A lock object can already be holding this claim. Remove it only
+            # if it is not hard-linked to any lock file.
+            try:
+                if self._claimfile.stat().st_nlink == 1:
+                    self._claimfile.unlink()
+            except FileNotFoundError:
+                pass
+            raise
         log.debug('laying claim: {}'.format(self._lockfile))
         # For quieting the logging output.
         loopcount = -1

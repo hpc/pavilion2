@@ -56,11 +56,8 @@ class _BuildLock(Lock):
 
     def _cleanup_failed_acquisition(self):
         """Remove our link if the first refresh fails after acquisition."""
-        try:
-            if os.path.samefile(self._claimfile, self._lockfile):
-                os.unlink(self._lockfile)
-        except FileNotFoundError:
-            pass
+        if os.path.samefile(self._claimfile, self._lockfile):
+            os.unlink(self._lockfile)
         try:
             self._claimfile.unlink()
         except FileNotFoundError:
