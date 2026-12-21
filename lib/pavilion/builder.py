@@ -56,6 +56,7 @@ class _AcquisitionTouchError(BaseException):
     """Carry a touch error through flufl's acquisition handler."""
 
     def __init__(self, error):
+        super().__init__(error)
         self.error = error
 
 
@@ -86,7 +87,7 @@ class _BuildLock(Lock):
                         self._discard_unlinked_claim()
                     else:
                         self._cleanup_failed_acquisition()
-                except BaseException as cleanup_error:
+                except BaseException as cleanup_error:  # pylint: disable=broad-except
                     error = cleanup_error
                 # flufl catches OSError from its post-link touch as if the
                 # link itself failed. Preserve the original error instead.
@@ -150,7 +151,8 @@ def _build_file_lock(path: Path, timeout: Optional[int] = None):
             while not stop.wait(_BUILD_LOCK_REFRESH_INTERVAL):
                 try:
                     lock.refresh()
-                except Exception:  # Keep retrying transient filesystem errors.
+                # Keep retrying transient filesystem errors.
+                except Exception:  # pylint: disable=broad-except
                     LOGGER.exception("Could not renew build lock %s", path)
 
         thread = threading.Thread(target=refresh, daemon=True)

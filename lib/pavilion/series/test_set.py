@@ -409,7 +409,7 @@ class TestSet:
                         deprecated_builds.add(old_name)
                     test.builder.rename_build()
                     test.build_name = test.builder.name
-                    test._save_build_reference()
+                    test._save_build_reference()  # pylint: disable=protected-access
                 except (TestRunError, OSError) as err:
                     tracker = self.mb_tracker.register(test)
                     tracker.error("Could not prepare rebuild: {}".format(err))

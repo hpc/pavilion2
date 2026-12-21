@@ -342,8 +342,9 @@ class TestRun(TestAttributes):
         build_path = self.builder.path
         refs = build_path.parent.parent/'build_refs'/self.builder.name
         try:
-            with builder._build_file_lock(
-                    builder._build_reference_lock_path(build_path)):
+            with builder._build_file_lock(  # pylint: disable=protected-access
+                    builder._build_reference_lock_path(  # pylint: disable=protected-access
+                        build_path)):
                 refs.mkdir(parents=True, exist_ok=True)
                 (refs/str(self.id)).touch()
                 self.save_attributes()
