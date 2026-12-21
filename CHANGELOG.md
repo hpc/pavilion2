@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report filesystem timeouts as build errors, accurately report failed staged
+  cleanup, and honor cancellation during build setup and publication.
 - Fail builds when the finished marker cannot be written or an unfinished
   build cannot be removed, and honor cancellation while waiting for locks.
 - Release build and reference locks before deleting staged cleanup artifacts,

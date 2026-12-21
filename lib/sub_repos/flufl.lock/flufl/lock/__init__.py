@@ -6,6 +6,7 @@
 # Modifications:
 # - Adapted to remove dependency on `public` package (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Removed custom `TimeOutError` in favor of native Python `TimeoutError` (2026, Hank Wikle, Los Alamos National Laboratory)
+# - Export a contention-specific TimeoutError subclass (2026)
 #
 # Original license text is included in LICENSE file.
 
@@ -14,6 +15,7 @@ from flufl.lock._lockfile import (
     AlreadyLockedError,
     Lock,
     LockError,
+    LockTimeoutError,
     LockState,
     NotLockedError,
     SEP,

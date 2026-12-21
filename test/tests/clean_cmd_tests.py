@@ -1,3 +1,4 @@
+import errno
 import json
 import shutil
 import tempfile
@@ -386,6 +387,79 @@ class CancelCmdTests(PavTestCase):
             self.assertFalse(build.exists())
             self.assertFalse(marker.exists())
             self.assertTrue(all(path.exists() for path in staged))
+
+    def test_staged_deletion_reports_missing_child(self):
+        """A vanished child is not success while the staged root remains."""
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = Path(tmp)/'staged'
+            staged.mkdir()
+            (staged/'remaining').touch()
+            msgs = []
+            with mock.patch.object(clean.shutil, 'rmtree',
+                                   side_effect=FileNotFoundError('child missing')):
+                self.assertFalse(clean._remove_staged([staged], msgs))
+            self.assertTrue(staged.exists())
+            self.assertEqual(len(msgs), 1)
+            self.assertIn('child missing', msgs[0])
+            msgs = []
+            self.assertTrue(clean._remove_staged([Path(tmp)/'gone'], msgs))
+            self.assertEqual(msgs, [])
+
+    def test_cleanup_does_not_count_failed_staged_deletion(self):
+        """An undeleted Spack tree is not reported as removed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            installs = root/'spack_installs'
+            builds.mkdir()
+            tests.mkdir()
+            install = installs/'a123456789abcdef'
+            install.mkdir(parents=True)
+            (install/'payload').touch()
+            with mock.patch.object(clean.shutil, 'rmtree',
+                                   side_effect=PermissionError('denied')):
+                count, msgs = clean.delete_unused_builds(
+                    {'max_threads': 1}, builds, tests)
+            self.assertEqual(count, 0)
+            self.assertTrue(any('denied' in msg for msg in msgs))
+            self.assertEqual(len(list(installs.glob('.pav-clean-*'))), 1)
+            clean.delete_unused_builds({'max_threads': 1}, builds, tests)
+            self.assertEqual(list(installs.glob('.pav-clean-*')), [])
+
+    def test_cleanup_reports_filesystem_timeout(self):
+        """A filesystem timeout is an error, not lock contention."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            install = root/'spack_installs'/'a123456789abcdef'
+            install.mkdir(parents=True)
+            timeout = TimeoutError(errno.ETIMEDOUT, 'filesystem timed out')
+            with mock.patch.object(clean, '_build_file_lock',
+                                   side_effect=timeout):
+                count, msgs = clean.delete_unused_builds(
+                    {'max_threads': 1}, builds, tests)
+            self.assertEqual(count, 0)
+            self.assertTrue(install.exists())
+            self.assertTrue(any('filesystem timed out' in msg for msg in msgs))
+
+    def test_clean_shows_build_errors_without_verbose(self):
+        """Cleanup errors must be visible with the default output options."""
+        args = arguments.get_parser().parse_args(['clean'])
+        clean_cmd = commands.get_command('clean')
+        clean_cmd.silence()
+        with mock.patch.object(clean, 'delete_tests', return_value=(0, [])), \
+                mock.patch.object(clean, 'delete_series', return_value=(0, [])), \
+                mock.patch.object(clean, 'delete_unused_builds',
+                                  return_value=(0, ['staged deletion failed'])), \
+                mock.patch.object(clean, 'delete_lingering_build_files',
+                                  return_value=[]), \
+                mock.patch.object(clean, 'clean_groups', return_value=(0, [])):
+            self.assertEqual(clean_cmd.run(self.pav_cfg, args), 0)
+        self.assertIn('staged deletion failed', clean_cmd.outfile.getvalue())
 
     def test_clean_with_created_flag(self):
         """Test clean command with multiple date formats."""

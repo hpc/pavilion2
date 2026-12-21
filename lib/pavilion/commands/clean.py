@@ -91,9 +91,8 @@ class CleanCommand(Command):
                                                                args.verbose)
             msgs.extend(clean.delete_lingering_build_files(pav_cfg, builds_dir, tests_dir,
                                                            args.verbose))
-            if args.verbose:
-                for msg in msgs:
-                    output.fprint(self.outfile, msg, color=output.YELLOW)
+            for msg in msgs:
+                output.fprint(self.outfile, msg, color=output.YELLOW)
             output.fprint(self.outfile, "Removed {} build(s).".format(rm_builds_count),
                           color=output.GREEN, clear=True)
 

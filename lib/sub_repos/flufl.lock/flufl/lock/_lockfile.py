@@ -7,6 +7,7 @@
 # - Remove dependencies on third-party `psutil`, `public`, and `typing_extensions` packages (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Modified Lock class to take `Path` object instead of string (2026, Hank Wikle, Los Alamos National Laboratory)
 # - Replaced custom `TimeOutError` with native Python `TimeoutError` (2026, Hank Wikle, Los Alamos National Laboratory)
+# - Distinguish lock contention timeouts from filesystem timeouts (2026)
 #
 # Original license text is included in LICENSE file.
 
@@ -56,6 +57,10 @@ logging.getLogger('flufl.lock').addHandler(NullHandler())
 
 class LockError(Exception):
     """Base class for all exceptions in this module."""
+
+
+class LockTimeoutError(TimeoutError):
+    """The lock could not be acquired within the requested time."""
 
 
 class AlreadyLockedError(LockError):
@@ -394,7 +399,7 @@ class Lock:
             if timeout_time is not None and timeout_time < datetime.now():
                 os.unlink(self._claimfile)
                 log.error('timed out')
-                raise TimeoutError('Could not acquire the lock')
+                raise LockTimeoutError('Could not acquire the lock')
             # Okay, we haven't timed out, but we didn't get the lock.  Let's
             # find out if the lock lifetime has expired.  Cache the release
             # time to avoid race conditions.  (LP: #827052)

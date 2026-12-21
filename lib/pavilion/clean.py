@@ -6,7 +6,7 @@ from functools import partial
 from pathlib import Path
 from typing import List, Tuple
 
-from flufl.lock import LockError
+from flufl.lock import LockError, LockTimeoutError
 
 from pavilion import dir_db
 from pavilion import groups
@@ -53,20 +53,34 @@ def _stage_build_artifacts(build_path: Path, spack_path: Path = None):
     return [dest for _, dest in staged]
 
 
-def _remove_staged(paths, msgs):
+def _remove_staged(paths, msgs) -> bool:
     """Remove staged artifacts without holding build or reference locks."""
+    removed = True
     for path in paths:
         try:
             if path.is_dir() and not path.is_symlink():
                 shutil.rmtree(path.as_posix())
             else:
                 path.unlink()
-        except FileNotFoundError:
-            # Another cleanup may have removed the same staged artifact.
-            continue
+        except FileNotFoundError as err:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                # Another cleanup removed the whole staged artifact.
+                continue
+            except OSError as stat_err:
+                msgs.append("Could not inspect staged build artifact {}: {}"
+                            .format(path, stat_err))
+                removed = False
+                continue
+            msgs.append("Could not remove staged build artifact {}: {}"
+                        .format(path, err))
+            removed = False
         except OSError as err:
             msgs.append("Could not remove staged build artifact {}: {}"
                         .format(path, err))
+            removed = False
+    return removed
 
 
 def _remove_abandoned_staged(parent: Path, builds_dir: Path, msgs):
@@ -91,7 +105,7 @@ def _remove_abandoned_staged(parent: Path, builds_dir: Path, msgs):
                     _build_file_lock(build_path.with_suffix('.lock'),
                                      timeout=0):
                 pass
-        except (TimeoutError, LockfileError, FileNotFoundError):
+        except (LockTimeoutError, LockfileError, FileNotFoundError):
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not check staged build artifact {}: {}"
@@ -154,13 +168,14 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                 if _has_live_build_references(builds_dir, path.name, tests_dir):
                     continue
                 staged = _stage_build_artifacts(path)
-        except (TimeoutError, LockfileError):
+        except (LockTimeoutError, LockfileError):
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not remove build {}: {}"
                         .format(path, err))
             continue
-        _remove_staged(staged, msgs)
+        if not _remove_staged(staged, msgs):
+            continue
         count += 1
         if verbose:
             msgs.append('Removed build {}.'.format(path.name))
@@ -186,14 +201,15 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                         continue
                     had_build = build_path.exists()
                     staged = _stage_build_artifacts(build_path, path)
-            except (TimeoutError, LockfileError):
+            except (LockTimeoutError, LockfileError):
                 continue
             except (OSError, LockError) as err:
                 msgs.append("Could not remove build or Spack install "
                             "tree {}: {}".format(path, err))
                 continue
 
-            _remove_staged(staged, msgs)
+            if not _remove_staged(staged, msgs):
+                continue
             count += 1
             if verbose:
                 if had_build:
@@ -211,7 +227,7 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                         _build_reference_lock_path(builds_dir/refs.name),
                         timeout=0):
                     _has_live_build_references(builds_dir, refs.name, tests_dir)
-            except (TimeoutError, LockfileError, FileNotFoundError):
+            except (LockTimeoutError, LockfileError, FileNotFoundError):
                 continue
             except (OSError, LockError) as err:
                 msgs.append("Could not clean build references {}: {}"
@@ -349,7 +365,7 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
                 if verbose:
                     msgs.append("Removed lingering build file {}."
                                 .format(path.name))
-        except (TimeoutError, LockfileError, FileNotFoundError):
+        except (LockTimeoutError, LockfileError, FileNotFoundError):
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not remove lingering build file {}: {}"

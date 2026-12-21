@@ -1,4 +1,5 @@
 import copy
+import errno
 import io
 import os
 import pathlib
@@ -15,7 +16,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from flufl.lock import NotLockedError
+from flufl.lock import LockTimeoutError, NotLockedError
 from pavilion import builder, arguments, wget, plugins, commands, extract, clean
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
 from pavilion.errors import (LockfileError, TestRunError, TestBuilderError,
@@ -268,6 +269,39 @@ class BuilderTests(PavTestCase):
                 self.assertNotIn(test, test_set.ready_to_start)
                 self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
 
+    def test_filesystem_timeout_is_not_retried(self):
+        """An OS timeout must fail rather than masquerade as contention."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        tracker = MultiBuildTracker().register(test)
+        cancel = threading.Event()
+        timeout = TimeoutError(errno.ETIMEDOUT, 'filesystem timed out')
+        with mock.patch.object(builder._BuildLock, '_write',
+                               side_effect=timeout) as write:
+            self.assertFalse(test.builder.build(test.id, tracker, cancel))
+        self.assertEqual(write.call_count, 1)
+        self.assertTrue(cancel.is_set())
+        self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+
+    def test_contention_timeouts_remain_timeout_errors(self):
+        """Local and filesystem contention use a distinct timeout type."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        tracker = MultiBuildTracker().register(test).tracker
+        with tracker.make_lock_context(test.builder.build_hash):
+            with self.assertRaises(LockTimeoutError):
+                with tracker.make_lock_context(test.builder.build_hash,
+                                               timeout=0):
+                    pass
+        lock_path = test.builder.path.with_suffix('.lock')
+        with builder._build_file_lock(lock_path):
+            with self.assertRaises(LockTimeoutError):
+                with builder._build_file_lock(lock_path, timeout=0):
+                    pass
+        self.assertTrue(issubclass(LockTimeoutError, TimeoutError))
+
     def test_unfinished_build_removal_error_is_not_scheduled(self):
         """An unremovable unfinished build fails the test set's build."""
         cfg = self._quick_test_cfg()
@@ -313,6 +347,92 @@ class BuilderTests(PavTestCase):
         self.assertFalse(test.builder.path.exists())
         self.assertFalse(test.build_origin_path.exists())
         self.assertEqual((test.build_path/'payload').read_text(), 'build output')
+
+    def test_cancel_during_build_preparation_does_not_launch(self):
+        """Cancellation during source setup prevents script execution."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        cancel = threading.Event()
+
+        def setup(path, tracker):
+            path.mkdir()
+            cancel.set()
+
+        with mock.patch.object(test.builder, '_setup_build_dir',
+                               side_effect=setup), \
+                mock.patch.object(builder.subprocess, 'Popen') as launch:
+            self.assertFalse(test.build(cancel_event=cancel))
+        launch.assert_not_called()
+        self.assertEqual(test.status.current().state, STATES.ABORTED)
+        self.assertFalse(test.builder.finished_path.exists())
+
+    def test_cancel_after_script_exit_prevents_publication(self):
+        """A successful short script must not publish after cancellation."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        cancel = threading.Event()
+        process = mock.Mock()
+
+        def setup(path, tracker):
+            path.mkdir()
+
+        def wait(timeout):
+            cancel.set()
+            return 0
+
+        process.wait.side_effect = wait
+        with mock.patch.object(test.builder, '_setup_build_dir',
+                               side_effect=setup), \
+                mock.patch.object(builder.subprocess, 'Popen',
+                                  return_value=process) as launch:
+            self.assertFalse(test.build(cancel_event=cancel))
+        launch.assert_called_once()
+        self.assertEqual(test.status.current().state, STATES.ABORTED)
+        self.assertFalse(test.builder.finished_path.exists())
+        self.assertFalse(test.build_origin_path.exists())
+
+    def test_cancel_before_marker_prevents_publication(self):
+        """A cancellation at build completion must not create the marker."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        cancel = threading.Event()
+
+        def build(path, cancel_event, test_id, tracker):
+            path.mkdir()
+            cancel.set()
+            return True
+
+        with mock.patch.object(test.builder, '_build', side_effect=build):
+            self.assertFalse(test.build(cancel_event=cancel))
+        self.assertEqual(test.status.current().state, STATES.ABORTED)
+        self.assertFalse(test.builder.finished_path.exists())
+
+    def test_cancel_during_copy_does_not_report_success(self):
+        """Cancel the run while preserving a completed shared build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        test.builder.path.mkdir()
+        (test.builder.path/'payload').write_text('shared')
+        test.builder.finished_path.touch()
+        self.addCleanup(shutil.rmtree, test.builder.path, ignore_errors=True)
+        self.addCleanup(_unlink_if_present, test.builder.finished_path)
+        cancel = threading.Event()
+        copy_build = test.builder.copy_build
+
+        def copy_then_cancel(dest):
+            copy_build(dest)
+            cancel.set()
+
+        with mock.patch.object(test.builder, 'copy_build',
+                               side_effect=copy_then_cancel):
+            self.assertFalse(test.build(cancel_event=cancel))
+        self.assertEqual(test.status.current().state, STATES.ABORTED)
+        self.assertTrue(test.builder.finished_path.exists())
+        self.assertEqual((test.builder.path/'payload').read_text(), 'shared')
 
     def test_build_lock_waits_are_cancellable(self):
         """Cancellation interrupts local and cross-process lock waits."""

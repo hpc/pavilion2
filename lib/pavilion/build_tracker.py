@@ -6,6 +6,8 @@ from collections import defaultdict
 from typing import List, ContextManager, Optional
 from contextlib import contextmanager
 
+from flufl.lock import LockTimeoutError
+
 from pavilion.status_file import STATES
 
 
@@ -64,7 +66,7 @@ class MultiBuildTracker:
             acquired = lock.acquire(timeout=timeout)
 
             if not acquired:
-                raise TimeoutError("Unable to acquire local lock.")
+                raise LockTimeoutError("Unable to acquire local lock.")
 
             yield
         finally:

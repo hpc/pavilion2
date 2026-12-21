@@ -24,7 +24,7 @@ import pavilion.config
 import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
-from flufl.lock import Lock, LockError
+from flufl.lock import Lock, LockError, LockTimeoutError
 from pavilion.errors import LockfileError, TestBuilderError, TestConfigError
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
@@ -39,6 +39,16 @@ _BUILD_LOCK_REFRESH_INTERVAL = 10
 def _build_reference_lock_path(build_path: Path) -> Path:
     """Return the short-held lock protecting a build's references."""
     return build_path.with_suffix('.refs.lock')
+
+
+def _build_cancelled(cancel_event: Optional[threading.Event],
+                     tracker: BuildTracker) -> bool:
+    """Record cancellation before starting or publishing build work."""
+    if cancel_event is not None and cancel_event.is_set():
+        tracker.update(state=STATES.ABORTED,
+                       note="Build canceled due to other builds failing.")
+        return True
+    return False
 
 
 class _BuildLock(Lock):
@@ -96,7 +106,7 @@ def _build_locks(tracker, build_hash: str, path: Path,
                 try:
                     stack.enter_context(make_lock())
                     break
-                except TimeoutError:
+                except LockTimeoutError:
                     continue
             else:
                 yield False
@@ -559,6 +569,8 @@ class TestBuilder:
                     tracker.update(state=STATES.ABORTED,
                                    note="Build canceled while waiting for lock.")
                     return False
+                if _build_cancelled(cancel_event, tracker):
+                    return False
                 if not self.finished_path.exists():
                     tracker.update(
                         state=STATES.BUILDING,
@@ -568,6 +580,11 @@ class TestBuilder:
                             cancel_event.set()
                         return False
                     if not self._build(self.path, cancel_event, test_id, tracker):
+                        if self.path.exists() or not _build_cancelled(
+                                cancel_event, tracker):
+                            self._name_failed_path(cancel_event, tracker)
+                        return False
+                    if _build_cancelled(cancel_event, tracker):
                         self._name_failed_path(cancel_event, tracker)
                         return False
                     try:
@@ -592,8 +609,15 @@ class TestBuilder:
                         state=STATES.BUILD_REUSED,
                         note="Build {s.name} is being reused.".format(s=self))
 
+                if _build_cancelled(cancel_event, tracker):
+                    return False
                 if on_success is not None:
-                    return on_success()
+                    prepared = on_success()
+                    if not prepared:
+                        return False
+                    if _build_cancelled(cancel_event, tracker):
+                        return False
+                    return True
         except (LockfileError, LockError, OSError) as err:
             tracker.error("Build lock or preparation failed: {}".format(err))
             if cancel_event is not None:
@@ -660,6 +684,8 @@ class TestBuilder:
             been successful.
         """
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             self._setup_build_dir(build_dir, tracker)
         except TestBuilderError as err:
@@ -668,10 +694,14 @@ class TestBuilder:
                       .format(build_dir, err)))
             return False
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         # Generate an anonymous spack environment for a new build.
         if self._spack_config is not None:
             self.create_spack_env(build_dir)
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             # Do the build, and wait for it to complete.
             with self.tmp_log_path.open('w') as build_log:
@@ -740,11 +770,15 @@ class TestBuilder:
                     "Could not move build log from '{}' to final location '{}': {}"
                     .format(self.tmp_log_path, build_dir, err))
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             self._fix_build_permissions(build_dir)
         except OSError as err:
             tracker.warn("Error fixing build permissions: %s".format(err))
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         if result != 0:
             # By convention, a positive return value indicates an internal errors in the script
             # itself, while a negative value indicates the process was terminated externally by a
