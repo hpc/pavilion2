@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Report lock renewal startup failures, avoid long reference sweeps for live
+  builds, and load bundled libraries before entries in ``PYTHONPATH``.
 - Report filesystem timeouts as build errors, accurately report failed staged
   cleanup, and honor cancellation during build setup and publication.
 - Fail builds when the finished marker cannot be written or an unfinished

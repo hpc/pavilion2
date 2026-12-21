@@ -5,6 +5,8 @@ import os
 import pathlib
 import shutil
 import stat
+import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -268,6 +270,59 @@ class BuilderTests(PavTestCase):
                     test_set.build()
                 self.assertNotIn(test, test_set.ready_to_start)
                 self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+
+    def test_renewal_thread_failure_is_not_scheduled(self):
+        """A failed renewal thread cannot make a failed build look ready."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo {}'.format(uuid.uuid4().hex)]
+        test = self._quick_test(cfg, build=False, finalize=False)
+        test_set = TestSet(self.pav_cfg, 'renewal_failure', [],
+                           ignore_errors=True)
+        test_set.ready_to_build = [test]
+        start = threading.Thread.start
+
+        def start_or_fail(thread):
+            if getattr(thread._target, '__name__', '') == 'refresh':
+                raise RuntimeError("can't start new thread")
+            return start(thread)
+
+        with mock.patch.object(threading.Thread, 'start', autospec=True,
+                               side_effect=start_or_fail):
+            test_set.build()
+        self.assertTrue(test.complete)
+        self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+        self.assertIn('Could not start lock renewal', test.status.current().note)
+        self.assertNotIn(test, test_set.ready_to_start)
+        self.assertFalse(test.builder.path.with_suffix('.lock').exists())
+
+    def test_launcher_prefers_bundled_libraries(self):
+        """A conflicting inherited PYTHONPATH cannot shadow bundled flufl."""
+        with tempfile.TemporaryDirectory() as tmp:
+            shadow = Path(tmp)/'flufl'
+            shadow.mkdir()
+            (shadow/'__init__.py').write_text(
+                'raise ImportError("inherited flufl was loaded")\n')
+            (shadow/'pavilion_probe.py').write_text('VALUE = 42\n')
+            env = dict(os.environ, PYTHONPATH=tmp,
+                       PAV_CONFIG_DIR=str(self.pav_config_dir))
+            result = subprocess.run(
+                [str(self.PAV_ROOT_DIR/'bin'/'pav'), '--version'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Pavilion ', result.stdout)
+
+            # Other flufl namespace members remain available after choosing
+            # Pavilion's bundled lock implementation.
+            env['PYTHONPATH'] = os.pathsep.join(
+                (str(self.PAV_ROOT_DIR/'lib'), tmp))
+            result = subprocess.run(
+                [sys.executable, '-c',
+                 'import flufl.lock, flufl.pavilion_probe; '
+                 'assert flufl.pavilion_probe.VALUE == 42'],
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_filesystem_timeout_is_not_retried(self):
         """An OS timeout must fail rather than masquerade as contention."""

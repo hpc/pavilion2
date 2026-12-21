@@ -220,7 +220,9 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
     refs_dir = builds_dir.parent/'build_refs'
     if refs_dir.exists():
         for refs in refs_dir.iterdir():
-            if not refs.is_dir():
+            # A known live build cannot be removed. Defer pruning its stale
+            # references so publication is not blocked by a long sweep.
+            if refs.name in used_build_paths or not refs.is_dir():
                 continue
             try:
                 with _build_file_lock(

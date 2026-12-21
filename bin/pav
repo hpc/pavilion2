@@ -2,7 +2,7 @@
 
 PAV_DIR="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 
-export PYTHONPATH="${PYTHONPATH}:${PAV_DIR}/lib"
+export PYTHONPATH="${PAV_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}"
 
 if [[ -d ${PAV_DIR}/.env ]]; then
     PYTHON=${PAV_DIR}/.env/bin/python

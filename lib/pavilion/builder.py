@@ -80,7 +80,11 @@ def _build_file_lock(path: Path, timeout: Optional[int] = None):
                     LOGGER.exception("Could not renew build lock %s", path)
 
         thread = threading.Thread(target=refresh, daemon=True)
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError as err:
+            raise OSError("Could not start lock renewal for {}: {}"
+                          .format(path, err)) from err
         try:
             yield
         finally:

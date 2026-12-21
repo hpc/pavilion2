@@ -220,6 +220,56 @@ class CancelCmdTests(PavTestCase):
         self.assertTrue(install.exists())
         self.assertTrue(log.exists())
 
+    def test_clean_defers_reference_sweep_for_live_build(self):
+        """Live builds do not hold publication locks for a reference sweep."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            name = 'a' * 16
+            test = tests/'s1.1'
+            test.mkdir()
+            (test/'attributes').write_text(json.dumps({'build_name': name}))
+            refs = root/'build_refs'/name
+            refs.mkdir(parents=True)
+            (refs/'s1.1').touch()
+            for index in range(100):
+                (refs/('s2.{}'.format(index + 1))).touch()
+
+            with mock.patch.object(clean, '_has_live_build_references',
+                                   side_effect=AssertionError('unexpected sweep')):
+                count, msgs = clean.delete_unused_builds(
+                    {'max_threads': 1}, builds, tests)
+            self.assertEqual(count, 0)
+            self.assertEqual(msgs, [])
+            self.assertTrue((refs/'s2.1').exists())
+
+            # Once the build is no longer live, a later cleanup prunes it.
+            shutil.rmtree(test)
+            clean.delete_unused_builds({'max_threads': 1}, builds, tests)
+            self.assertFalse(refs.exists())
+
+    def test_cleanup_reports_renewal_thread_start_failure(self):
+        """Failure to start renewal is reported, not treated as contention."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            install = root/'spack_installs'/'a123456789abcdef'
+            install.mkdir(parents=True)
+            with mock.patch.object(threading.Thread, 'start',
+                                   side_effect=RuntimeError('thread limit')):
+                count, msgs = clean.delete_unused_builds(
+                    {'max_threads': 1}, builds, tests)
+            self.assertEqual(count, 0)
+            self.assertTrue(install.exists())
+            self.assertTrue(any('Could not start lock renewal' in msg
+                                for msg in msgs))
+
     def test_cleanup_ignores_abandoned_workspace_lock(self):
         """A stale workspace lock cannot prevent unrelated cleanup."""
         builds = self.working_dir/'builds'
