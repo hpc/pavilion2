@@ -5,6 +5,7 @@ import pathlib
 import shutil
 import stat
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -16,7 +17,7 @@ from unittest import mock
 
 from pavilion import builder, arguments, wget, plugins, commands, extract
 from pavilion.build_tracker import MultiBuildTracker, DummyTracker
-from pavilion.errors import TestRunError, TestBuilderError
+from pavilion.errors import LockfileError, TestRunError, TestBuilderError
 from pavilion.status_file import STATES
 from pavilion.unittest import PavTestCase
 
@@ -125,6 +126,56 @@ class BuilderTests(PavTestCase):
             self.assertFalse(second_thread.is_alive())
             self.assertEqual(results, [True, True])
             self.assertEqual(build.call_count, 1)
+
+    def test_expired_build_lock_is_not_broken(self):
+        """An expired lease must not allow another builder to proceed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'build.lock'
+            owner = builder._BuildLock(path, lifetime=-60)
+            contender = builder._BuildLock(path, lifetime=60)
+            with owner:
+                with self.assertRaisesRegex(LockfileError, 'may still be in use'):
+                    contender.lock()
+                self.assertTrue(path.exists())
+                self.assertFalse(contender._claimfile.exists())
+                self.assertTrue(owner.is_locked)
+
+    def test_build_lock_refresh_retries(self):
+        """A transient renewal error must not stop later renewals."""
+        renewed = threading.Event()
+        calls = []
+
+        def refresh():
+            calls.append(None)
+            if len(calls) == 1:
+                raise OSError('temporary filesystem error')
+            renewed.set()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(builder, '_BUILD_LOCK_REFRESH_INTERVAL', 0.01), \
+                mock.patch.object(builder._BuildLock, 'refresh', side_effect=refresh), \
+                self.assertLogs(builder.LOGGER, level='ERROR') as logs:
+            with builder._build_file_lock(Path(tmp)/'build.lock'):
+                self.assertTrue(renewed.wait(5))
+        self.assertGreaterEqual(len(calls), 2)
+        self.assertIn('temporary filesystem error', logs.output[0])
+
+    def test_build_reports_expired_lock(self):
+        """Report an expired lock without modifying the active build."""
+        cfg = self._quick_test_cfg()
+        cfg['build']['cmds'] = ['echo shared']
+        test = self._quick_test(cfg, build=False, finalize=False)
+        tracker = MultiBuildTracker().register(test)
+        path = test.builder.path
+        path.mkdir()
+        payload = path/'active'
+        payload.touch()
+        lock_path = path.parent/(test.builder.name + '.lock')
+        with builder._BuildLock(lock_path, lifetime=-60):
+            self.assertFalse(test.builder.build(test.id, tracker))
+            self.assertEqual(test.status.current().state, STATES.BUILD_ERROR)
+            self.assertTrue(payload.exists())
+            self.assertFalse(test.builder.finished_path.exists())
 
     def test_setup_build_dir(self):
         """Make sure we can correctly handle all of the various archive

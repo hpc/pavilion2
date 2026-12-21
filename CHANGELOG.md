@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Prevented an expired build lock from being broken while its owner may still
+  be building, including when lock renewal fails. If an owner has stopped and
+  left an expired lock behind, an administrator must verify that it is no
+  longer in use before removing the lock and its associated claim file.
 - Prevented concurrent Pavilion processes from deleting or rebuilding the same
   unfinished build while another process is still using it.
 

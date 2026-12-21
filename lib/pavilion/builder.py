@@ -6,6 +6,7 @@ the TestBuilder class itself."""
 import glob
 import hashlib
 import io
+import logging
 import os
 import shutil
 import stat
@@ -24,24 +25,44 @@ import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
 from flufl.lock import Lock
-from pavilion.errors import TestBuilderError, TestConfigError
+from pavilion.errors import LockfileError, TestBuilderError, TestConfigError
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
 from pavilion.test_config.spack import SpackEnvConfig
 from pavilion.micro import set_default, remove_none
 
 CONFIG_FNAMES = ("suite.yaml", "hosts.yaml", "modes.yaml", "os.yaml")
+LOGGER = logging.getLogger(__name__)
+_BUILD_LOCK_REFRESH_INTERVAL = 10
+
+
+class _BuildLock(Lock):
+    """Never break an expired lock: its builder may still be running."""
+
+    def _break(self):
+        # flufl creates this contender's claim before attempting acquisition.
+        try:
+            self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+        raise LockfileError(
+            "Build lock {} has expired but may still be in use. Verify its "
+            "owner has stopped before removing the lock and its claim file."
+            .format(self._lockfile))
 
 
 @contextmanager
 def _build_file_lock(path: Path):
     """Hold and periodically renew the shared build lock."""
-    with Lock(path, lifetime=60) as lock:
+    with _BuildLock(path, lifetime=60) as lock:
         stop = threading.Event()
 
         def refresh():
-            while not stop.wait(10):
-                lock.refresh()
+            while not stop.wait(_BUILD_LOCK_REFRESH_INTERVAL):
+                try:
+                    lock.refresh()
+                except Exception:  # Keep retrying transient filesystem errors.
+                    LOGGER.exception("Could not renew build lock %s", path)
 
         thread = threading.Thread(target=refresh, daemon=True)
         thread.start()
@@ -506,36 +527,41 @@ class TestBuilder:
             mb_tracker = tracker.tracker
             # Different trackers and Pavilion processes can build the same
             # hash, whether their builds run locally or on allocated nodes.
-            with mb_tracker.make_lock_context(self.build_hash), \
-                    _build_file_lock(self.path.parent / f"{self.name}.lock"):
+            try:
+                with mb_tracker.make_lock_context(self.build_hash), \
+                        _build_file_lock(self.path.parent / f"{self.name}.lock"):
 
-                # Make sure the build wasn't created while we waited for
-                # the lock.
-                if not self.finished_path.exists():
-                    tracker.update(
-                        state=STATES.BUILDING,
-                        note="Starting build {}.".format(self.name))
+                    # Make sure the build wasn't created while we waited for
+                    # the lock.
+                    if not self.finished_path.exists():
+                        tracker.update(
+                            state=STATES.BUILDING,
+                            note="Starting build {}.".format(self.name))
 
-                    # If the build directory exists, we're assuming there was
-                    # an incomplete build at this point.
-                    if self.path.exists():
-                        if not self._remove_existing_path(tracker):
+                        # If the build directory exists, we're assuming there was
+                        # an incomplete build at this point.
+                        if self.path.exists():
+                            if not self._remove_existing_path(tracker):
+                                return False
+
+                        if not self._build(self.path, cancel_event, test_id, tracker):
+                            self._name_failed_path(cancel_event, tracker)
                             return False
 
-                    if not self._build(self.path, cancel_event, test_id, tracker):
-                        self._name_failed_path(cancel_event, tracker)
-                        return False
+                        try:
+                            self.finished_path.touch()
+                        except OSError:
+                            tracker.warn("Could not touch '<build>.finished' file.")
 
-                    try:
-                        self.finished_path.touch()
-                    except OSError:
-                        tracker.warn("Could not touch '<build>.finished' file.")
+                    else:
+                        tracker.update(
+                            state=STATES.BUILD_REUSED,
+                            note="Build {s.name} created while waiting for build "
+                                "lock.".format(s=self))
 
-                else:
-                    tracker.update(
-                        state=STATES.BUILD_REUSED,
-                        note="Build {s.name} created while waiting for build "
-                            "lock.".format(s=self))
+            except LockfileError as err:
+                tracker.error(str(err))
+                return False
 
         else:
             tracker.update(
