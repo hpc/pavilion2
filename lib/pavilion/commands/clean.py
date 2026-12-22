@@ -89,11 +89,12 @@ class CleanCommand(Command):
             output.fprint(self.outfile, "Removing Builds ({})".format(working_dir), end=end)
             rm_builds_count, msgs = clean.delete_unused_builds(pav_cfg, builds_dir, tests_dir,
                                                                args.verbose)
-            msgs.extend(clean.delete_lingering_build_files(pav_cfg, builds_dir, tests_dir,
-                                                           args.verbose))
-            if args.verbose:
-                for msg in msgs:
-                    output.fprint(self.outfile, msg, color=output.YELLOW)
+            for msg in clean.delete_lingering_build_files(
+                    pav_cfg, builds_dir, tests_dir, args.verbose):
+                if msg not in msgs:
+                    msgs.append(msg)
+            for msg in msgs:
+                output.fprint(self.outfile, msg, color=output.YELLOW, width=None)
             output.fprint(self.outfile, "Removed {} build(s).".format(rm_builds_count),
                           color=output.GREEN, clear=True)
 

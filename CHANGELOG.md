@@ -5,6 +5,41 @@ All notable changes to Pavilion will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Prevented concurrent Pavilion processes from removing or replacing the same
+  unfinished build while another process is building it. Build locks are
+  renewed while held and are not automatically broken on expiry; an
+  administrator must verify that the owner has stopped before removing an
+  expired lock and its claim file. Cleanup reports locks that appear expired
+  and identifies the recovery needed.
+- Prevented `pav clean` from removing an active build or its lock, including
+  when a test starts after cleanup scans the working directory. Reused builds
+  are also protected while they are copied into test run directories.
+- Fixed `pav clean` leaving unused build directories behind when their names
+  were not recognized as test IDs, and removed their associated Spack install
+  trees when they are no longer needed.
+- Kept rebuilt tests' build files and Spack installs in their configured
+  working directory when multiple configuration directories are in use.
+- Reported a build failure when an unfinished build cannot be removed or its
+  completion marker cannot be written, rather than treating the build as
+  successful. Builds waiting for a lock also respond to cancellation.
+- Avoided a potential subprocess launch deadlock when builds run in
+  multithreaded Pavilion processes.
+- Fixed Spack 1.0 test builds so copied run environments can load packages
+  after their shared build directory has been removed.
+- Fixed Python 3.14 tar extraction to retain directory permissions while
+  applying safety checks, and fixed `pav isolate` handling of circular
+  symlinks when copying test runs.
+- Fixed Python 3.14 file logging by retaining the in-process lock expected by
+  the logging handler.
+- Fixed Python 3.14 parallel result parsing by initializing configured result
+  parser plugins in worker processes.
+- Ensured Pavilion loads its bundled libraries before conflicting packages on
+  the Python path, while retaining imports from the launch directory.
+
 ## [2.6.2] - 2026-08-25
 
 ### Added
@@ -14,22 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Fixed Spack 1.0 test builds so copied run environments can load packages
-  after their shared build has been removed.
 - Fixed a race condition which caused result loggers to sometimes read tests' result files before
   they had been fully written, resulting in `null` results and missing keys in the result log.
-- Fixed tar archive extraction on Python 3.14, allowing build-time `create_files`
-  to run after extracting source archives.
-- Preserved restrictive directory permissions when extracting build archives
-  on Python 3.14 while retaining the tar data filter's safety checks.
-- Fixed concurrent series ID counter testing on Python 3.14, whose default
-  multiprocessing start method requires pickleable worker functions.
-- Fixed file logging on Python 3.14, whose handler implementation requires
-  an in-process lock in addition to Pavilion's cross-process file lock.
-- Fixed parallel result parsing in threaded runs using spawned workers that
-  initialize configured plugins without inheriting locks from the parent.
-- Fixed resolved directory copying on Python 3.14, which reports circular
-  symlinks as self-resolving paths instead of raising an exception.
 - Fixed an issue that caused tests to be incorrectly scheduled on overlapping sets of nodes when
   using chunking.
 - Fixed a bug that generated an incorrect kickoff script under certain conditions when

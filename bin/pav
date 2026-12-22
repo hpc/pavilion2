@@ -2,7 +2,7 @@
 
 PAV_DIR="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
 
-export PYTHONPATH="${PYTHONPATH}:${PAV_DIR}/lib"
+export PYTHONPATH="${PAV_DIR}/lib${PYTHONPATH:+:${PYTHONPATH}}"
 
 if [[ -d ${PAV_DIR}/.env ]]; then
     PYTHON=${PAV_DIR}/.env/bin/python
@@ -23,7 +23,7 @@ umask ${UMASK}
 if [[ -n ${SHARED_GROUP} ]]; then
     # We have to construct a command string that has properly escaped and
     # quoted
-    CMD="${PYTHON} -m pavilion.main"
+    printf -v CMD '%q %q' "${PYTHON}" "${PAV_DIR}/bin/pav_main.py"
     for arg in "$@"; do
         arg=\"$(echo ${arg} | sed 's/"/\\"/g')\"
         CMD="${CMD} ${arg}"
@@ -37,5 +37,5 @@ if [[ -n ${SHARED_GROUP} ]]; then
 EOF
 
 else
-    ${PYTHON} -m pavilion.main "$@"
+    "${PYTHON}" "${PAV_DIR}/bin/pav_main.py" "$@"
 fi

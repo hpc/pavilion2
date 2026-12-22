@@ -6,6 +6,7 @@ the TestBuilder class itself."""
 import glob
 import hashlib
 import io
+import logging
 import os
 import shutil
 import stat
@@ -16,21 +17,182 @@ import time
 import signal
 import urllib.parse
 from pathlib import Path
-from typing import Union, Dict, Optional, List, IO
-from contextlib import ExitStack
+from typing import Union, Dict, Optional, List, IO, Callable
+from contextlib import ExitStack, contextmanager
 
 import pavilion.config
 import pavilion.errors
 from pavilion import extract, utils, wget, create_files
 from pavilion.build_tracker import BuildTracker
-from flufl.lock import Lock
-from pavilion.errors import TestBuilderError, TestConfigError
+from flufl.lock import Lock, LockError
+from pavilion.errors import (LockfileError, LockTimeoutError, TestBuilderError,
+                             TestConfigError)
 from pavilion.status_file import TestStatusFile, STATES
 from pavilion.test_config import parse_timeout
 from pavilion.test_config.spack import SpackEnvConfig
 from pavilion.micro import set_default, remove_none
 
 CONFIG_FNAMES = ("suite.yaml", "hosts.yaml", "modes.yaml", "os.yaml")
+LOGGER = logging.getLogger(__name__)
+_BUILD_LOCK_REFRESH_INTERVAL = 10
+
+
+def _build_reference_lock_path(build_path: Path) -> Path:
+    """Return the short-held lock protecting a build's references."""
+    return build_path.with_suffix('.refs.lock')
+
+
+def _build_cancelled(cancel_event: Optional[threading.Event],
+                     tracker: BuildTracker) -> bool:
+    """Record cancellation before starting or publishing build work."""
+    if cancel_event is not None and cancel_event.is_set():
+        tracker.update(state=STATES.ABORTED,
+                       note="Build canceled due to other builds failing.")
+        return True
+    return False
+
+
+class _AcquisitionTouchError(BaseException):
+    """Carry a touch error through flufl's acquisition handler."""
+
+    def __init__(self, error):
+        super().__init__(error)
+        self.error = error
+
+
+class _BuildLock(Lock):
+    """Never break an expired lock: its builder may still be running."""
+
+    def _discard_unlinked_claim(self):
+        """Discard our claim only when it has no other hard links."""
+        try:
+            if self._claimfile.stat().st_nlink == 1:
+                self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+
+    def lock(self, timeout=None):
+        """Acquire using flufl while handling Pavilion-specific failures."""
+        touch = self._touch
+        touch_count = 0
+
+        def acquisition_touch(*args, **kwargs):
+            nonlocal touch_count
+            touch_count += 1
+            try:
+                return touch(*args, **kwargs)
+            except BaseException as error:
+                try:
+                    if touch_count == 1:
+                        self._discard_unlinked_claim()
+                    else:
+                        self._cleanup_failed_acquisition()
+                except BaseException as cleanup_error:  # pylint: disable=broad-except
+                    error = cleanup_error
+                # flufl catches OSError from its post-link touch as if the
+                # link itself failed. Preserve the original error instead.
+                raise _AcquisitionTouchError(error) from error
+
+        original = self.__dict__.get('_touch')
+        self._touch = acquisition_touch
+        try:
+            super().lock(timeout)
+        except _AcquisitionTouchError as err:
+            raise err.error from None
+        except TimeoutError as err:
+            self._discard_unlinked_claim()
+            # Check the origin as well as the message: a filesystem
+            # timeout must not be mistaken for lock contention.
+            traceback = err.__traceback__
+            while traceback.tb_next is not None:
+                traceback = traceback.tb_next
+            if (traceback.tb_frame.f_code is Lock.lock.__code__ and
+                    err.errno is None and err.args ==
+                    ('Could not acquire the lock',)):
+                raise LockTimeoutError(str(err)) from err
+            raise
+        except BaseException:
+            self._discard_unlinked_claim()
+            raise
+        finally:
+            if original is None:
+                del self._touch
+            else:
+                self._touch = original
+
+    def _cleanup_failed_acquisition(self):
+        """Remove our link if the first refresh fails after acquisition."""
+        if os.path.samefile(self._claimfile, self._lockfile):
+            os.unlink(self._lockfile)
+        try:
+            self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+
+    def _break(self):
+        # flufl creates this contender's claim before attempting acquisition.
+        try:
+            self._claimfile.unlink()
+        except FileNotFoundError:
+            pass
+        raise LockfileError(
+            "Build lock {} has expired but may still be in use. Verify its "
+            "owner has stopped before removing the lock and its claim file."
+            .format(self._lockfile))
+
+
+@contextmanager
+def _build_file_lock(path: Path, timeout: Optional[int] = None):
+    """Hold and periodically renew the shared build lock."""
+    with _BuildLock(path, lifetime=60, default_timeout=timeout) as lock:
+        stop = threading.Event()
+
+        def refresh():
+            while not stop.wait(_BUILD_LOCK_REFRESH_INTERVAL):
+                try:
+                    lock.refresh()
+                # Keep retrying transient filesystem errors.
+                except Exception:  # pylint: disable=broad-except
+                    LOGGER.exception("Could not renew build lock %s", path)
+
+        thread = threading.Thread(target=refresh, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError as err:
+            raise OSError("Could not start lock renewal for {}: {}"
+                          .format(path, err)) from err
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+
+@contextmanager
+def _build_locks(tracker, build_hash: str, path: Path,
+                 cancel_event: Optional[threading.Event]):
+    """Acquire the local and filesystem locks, checking for cancellation."""
+    with ExitStack() as stack:
+        if cancel_event is None:
+            stack.enter_context(tracker.make_lock_context(build_hash))
+            stack.enter_context(_build_file_lock(path))
+            yield True
+            return
+
+        for make_lock in (
+                lambda: tracker.make_lock_context(build_hash, timeout=0.2),
+                lambda: _build_file_lock(path, timeout=1)):
+            while not cancel_event.is_set():
+                try:
+                    stack.enter_context(make_lock())
+                    break
+                except LockTimeoutError:
+                    continue
+            else:
+                yield False
+                return
+        yield not cancel_event.is_set()
+
 
 class TestBuilder:
     """Manages a test build and their organization.
@@ -74,6 +236,7 @@ class TestBuilder:
         """
 
         self._pav_cfg = pav_cfg
+        self._working_dir = working_dir
         self._config = config
         self._spack_config = spack_config
         self._script_path = script
@@ -282,7 +445,7 @@ class TestBuilder:
 
         base_hash = self.build_hash
 
-        builds_dir = self._pav_cfg.working_dir/'builds'
+        builds_dir = self._working_dir/'builds'
         name = base_hash
         path = builds_dir/name
 
@@ -304,9 +467,13 @@ class TestBuilder:
         """Rechecks deprecation and updates the build name."""
 
         self.name = self.name_build()
-        self.path = self._pav_cfg.working_dir/'builds'/self.name  # type: Path
-        self.spack_install_path = \
-            self._pav_cfg.working_dir/'spack_installs'/self.name
+        self.path = self._working_dir/'builds'/self.name  # type: Path
+        self.spack_install_path = self._working_dir/'spack_installs'/self.name
+        self.tmp_log_path = self.path.with_suffix('.log')
+        self.log_path = self.path/self.LOG_NAME
+        timeout_file = self._config.get('timeout_file')
+        self._timeout_file = (self.path/timeout_file if timeout_file is not None
+                              else self.tmp_log_path)
         fail_name = 'fail.{}.{}'.format(self.name, time.time())
         self.fail_path = self.path.parent/fail_name
         self.finished_path = self.path.with_suffix(self.FINISHED_SUFFIX)
@@ -459,75 +626,83 @@ class TestBuilder:
             cancel_event.set()
 
     def build(self, test_id: str, tracker: BuildTracker,
-              cancel_event: threading.Event = None) -> bool:
-        """Perform the build if needed, do a soft-link copy of the build
-        directory into our test directory, and note that we've used the given
-        build.
+              cancel_event: threading.Event = None,
+              on_success: Optional[Callable[[], bool]] = None) -> bool:
+        """Build or reuse the shared build and prepare it under its lock.
 
-        :param test_id: The test id for the test initiating this build.
-        :param tracker: A thread-safe tracker object for keeping info on what the
-            build is doing.
-        :param cancel_event: Allows builds to tell each other
-            to die.
-        :return: True if these steps completed successfully.
+        :param test_id: The test id initiating this build.
+        :param tracker: Tracker for build status and errors.
+        :param cancel_event: Event used to cancel related builds.
+        :param on_success: Optional preparation performed before releasing the
+            build lock; return False if preparation fails.
+        :return: True if the build and preparation succeeded.
         """
-
-        if not self.finished_path.exists():
-            # Make sure another test doesn't try to do the build at
-            # the same time.
-            # Note cleanup of failed builds HAS to occur under this lock to
-            # avoid a race condition, even though it would be way simpler to
-            # do it in .build()
-
-            tracker.update(
-                state=STATES.BUILD_WAIT,
-                note="Waiting on lock for build {}.".format(self.name))
-
-            mb_tracker = tracker.tracker
-            locks = [mb_tracker.make_lock_context(self.build_hash)]
-
-            # Only use NFS Lock if building on nodes
-            if self._pav_cfg.get('build', {}).get('on_nodes', 'false').lower() == 'true':
-                locks.append(Lock(self.path.parent / f"{self.name}.lock", lifetime=3))
-
-            # Allows for variable number of locks
-            with ExitStack() as stack:
-                for lock in locks:
-                    stack.enter_context(lock)
-
-                # Make sure the build wasn't created while we waited for
-                # the lock.
+        tracker.update(
+            state=STATES.BUILD_WAIT,
+            note="Waiting on lock for build {}.".format(self.name))
+        mb_tracker = tracker.tracker
+        try:
+            with _build_locks(mb_tracker, self.build_hash,
+                              self.path.parent / f"{self.name}.lock",
+                              cancel_event) as acquired:
+                if not acquired:
+                    tracker.update(state=STATES.ABORTED,
+                                   note="Build canceled while waiting for lock.")
+                    return False
+                if _build_cancelled(cancel_event, tracker):
+                    return False
                 if not self.finished_path.exists():
                     tracker.update(
                         state=STATES.BUILDING,
                         note="Starting build {}.".format(self.name))
-
-                    # If the build directory exists, we're assuming there was
-                    # an incomplete build at this point.
-                    if self.path.exists():
-                        if not self._remove_existing_path(tracker):
-                            return False
-
+                    if self.path.exists() and not self._remove_existing_path(tracker):
+                        if cancel_event is not None:
+                            cancel_event.set()
+                        return False
                     if not self._build(self.path, cancel_event, test_id, tracker):
+                        if self.path.exists() or not _build_cancelled(
+                                cancel_event, tracker):
+                            self._name_failed_path(cancel_event, tracker)
+                        return False
+                    if _build_cancelled(cancel_event, tracker):
                         self._name_failed_path(cancel_event, tracker)
                         return False
-
                     try:
                         self.finished_path.touch()
-                    except OSError:
-                        tracker.warn("Could not touch '<build>.finished' file.")
-
+                    except OSError as err:
+                        tracker.error("Could not mark build finished: {}"
+                                      .format(err))
+                        if cancel_event is not None:
+                            cancel_event.set()
+                        try:
+                            self.finished_path.unlink()
+                        except FileNotFoundError:
+                            pass
+                        except OSError as unlink_err:
+                            tracker.error("Could not remove finished marker: {}"
+                                          .format(unlink_err))
+                            return False
+                        self._name_failed_path(cancel_event, tracker)
+                        return False
                 else:
                     tracker.update(
                         state=STATES.BUILD_REUSED,
-                        note="Build {s.name} created while waiting for build "
-                            "lock.".format(s=self))
+                        note="Build {s.name} is being reused.".format(s=self))
 
-        else:
-            tracker.update(
-                note=("Build {s.name} is being reused.".format(s=self)),
-                state=STATES.BUILD_REUSED)
-
+                if _build_cancelled(cancel_event, tracker):
+                    return False
+                if on_success is not None:
+                    prepared = on_success()
+                    if not prepared:
+                        return False
+                    if _build_cancelled(cancel_event, tracker):
+                        return False
+                    return True
+        except (LockfileError, LockError, OSError) as err:
+            tracker.error("Build lock or preparation failed: {}".format(err))
+            if cancel_event is not None:
+                cancel_event.set()
+            return False
         return True
 
     def create_spack_env(self, build_dir):
@@ -589,6 +764,8 @@ class TestBuilder:
             been successful.
         """
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             self._setup_build_dir(build_dir, tracker)
         except TestBuilderError as err:
@@ -597,10 +774,14 @@ class TestBuilder:
                       .format(build_dir, err)))
             return False
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         # Generate an anonymous spack environment for a new build.
         if self._spack_config is not None:
             self.create_spack_env(build_dir)
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             # Do the build, and wait for it to complete.
             with self.tmp_log_path.open('w') as build_log:
@@ -609,7 +790,7 @@ class TestBuilder:
 
                 proc = subprocess.Popen(cmd,
                                         cwd=build_dir.as_posix(),
-                                        preexec_fn=os.setsid,
+                                        start_new_session=True,
                                         stdout=build_log,
                                         stderr=build_log,
                                         stdin=subprocess.DEVNULL)
@@ -669,11 +850,15 @@ class TestBuilder:
                     "Could not move build log from '{}' to final location '{}': {}"
                     .format(self.tmp_log_path, build_dir, err))
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         try:
             self._fix_build_permissions(build_dir)
         except OSError as err:
             tracker.warn("Error fixing build permissions: %s".format(err))
 
+        if _build_cancelled(cancel_event, tracker):
+            return False
         if result != 0:
             # By convention, a positive return value indicates an internal errors in the script
             # itself, while a negative value indicates the process was terminated externally by a

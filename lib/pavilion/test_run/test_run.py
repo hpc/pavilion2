@@ -18,6 +18,7 @@ import os
 import signal
 from pathlib import Path
 from typing import Any, TextIO, Union, Dict, Optional, List
+from flufl.lock import LockError
 import yc_yaml as yaml
 
 from pavilion.config import PavConfig
@@ -328,10 +329,29 @@ class TestRun(TestAttributes):
         script = self.make_script(script, 'run')
         script.write(self.run_tmpl_path)
 
-        self.save_attributes()
+        if self.builder is None:
+            self.save_attributes()
+        else:
+            self._save_build_reference()
         self.status.set(STATES.CREATED, "Test directory setup complete.")
 
         self.saved = True
+
+    def _save_build_reference(self) -> None:
+        """Publish a build reference under its reference lock."""
+        build_path = self.builder.path
+        refs = build_path.parent.parent/'build_refs'/self.builder.name
+        try:
+            with builder._build_file_lock(  # pylint: disable=protected-access
+                    builder._build_reference_lock_path(  # pylint: disable=protected-access
+                        build_path)):
+                refs.mkdir(parents=True, exist_ok=True)
+                (refs/str(self.id)).touch()
+                self.save_attributes()
+        except (errors.LockfileError, LockError, OSError) as err:
+            raise TestRunError(
+                "Could not save build reference for test {}: {}"
+                .format(self.id, err)) from err
 
     def _make_builder(self) -> builder.TestBuilder:
 
@@ -656,8 +676,11 @@ class TestRun(TestAttributes):
             # evaluated to true
             return True
 
-        if self.builder.build(self.id, tracker=tracker,
-                              cancel_event=cancel_event):
+        copy_failed = False
+
+        def prepare_build():
+            """Copy the shared build while its build lock is held."""
+            nonlocal copy_failed
             # Create the build origin path, to make tracking a test's build
             # a bit easier.
             self.build_origin_path.symlink_to(self.builder.path)
@@ -678,22 +701,32 @@ class TestRun(TestAttributes):
             except errors.TestBuilderError as err:
                 tracker.fail("Error copying build: {}".format(err.args[0]))
                 cancel_event.set()
-            build_success = True
+                copy_failed = True
+                return False
+            return True
 
-        else:
+        build_success = self.builder.build(
+            self.id, tracker=tracker, cancel_event=cancel_event,
+            on_success=prepare_build)
+        if not build_success and not copy_failed:
+            moved_failed_build = False
             try:
                 self.builder.fail_path.rename(self.build_path)
+                moved_failed_build = True
+            except FileNotFoundError:
+                # No failed build directory exists if locking or removal
+                # failed before a build could start.
+                pass
             except OSError as err:
                 tracker.error("Could not move failed build: {}".format(err))
 
-            for file in utils.flat_walk(self.build_path):
-                try:
-                    file.chmod(file.stat().st_mode | 0o220)
-                except FileNotFoundError:
-                    # Builds can have symlinks that point to non-existent files.
-                    pass
-            build_success = False
-
+            if moved_failed_build:
+                for file in utils.flat_walk(self.build_path):
+                    try:
+                        file.chmod(file.stat().st_mode | 0o220)
+                    except FileNotFoundError:
+                        # Builds can have symlinks that point to non-existent files.
+                        pass
         self.build_log.symlink_to(self.build_path/'pav_build_log')
 
         if build_success:
