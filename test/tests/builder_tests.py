@@ -3,6 +3,8 @@ import errno
 import io
 import os
 import pathlib
+import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -598,6 +600,84 @@ class BuilderTests(PavTestCase):
         self.assertFalse(test.builder.path.exists())
         self.assertFalse(test.build_origin_path.exists())
         self.assertEqual((test.build_path/'payload').read_text(), 'build output')
+
+    def test_cancel_build_terminates_process_group(self):
+        """A cancelled build kills its script and its child process group."""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp)/'pids'
+            pending = marker.with_suffix('.tmp')
+            cfg = self._quick_test_cfg()
+            cfg['shebang'] = '#!/bin/bash'
+            cfg['build']['cmds'] = [
+                'sleep 60 &',
+                'child=$!',
+                "printf '%s %s' \"$$\" \"$child\" > {}".format(
+                    shlex.quote(str(pending))),
+                'mv {} {}'.format(shlex.quote(str(pending)),
+                                  shlex.quote(str(marker))),
+                'wait',
+            ]
+            test = self._quick_test(cfg, build=False, finalize=False)
+            cancel = threading.Event()
+            results = []
+            processes = []
+            child = None
+            real_popen = subprocess.Popen
+            real_killpg = os.killpg
+
+            def launch(*args, **kwargs):
+                process = real_popen(*args, **kwargs)
+                processes.append(process)
+                return process
+
+            def guarded_killpg(group, sig):
+                if group == os.getpgrp():
+                    raise AssertionError('Build shares the test process group')
+                real_killpg(group, sig)
+
+            thread = threading.Thread(
+                target=lambda: results.append(test.build(cancel_event=cancel)))
+            with mock.patch.object(builder.subprocess, 'Popen',
+                                   side_effect=launch), \
+                    mock.patch.object(builder.os, 'killpg',
+                                      side_effect=guarded_killpg) as kill_group:
+                thread.start()
+                try:
+                    deadline = time.monotonic() + 15
+                    while not marker.exists() and time.monotonic() < deadline:
+                        if not thread.is_alive():
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(marker.exists(), 'Build did not start')
+                    parent, child = (int(pid) for pid in marker.read_text().split())
+                    self.assertEqual(os.getpgid(parent), parent)
+                    self.assertEqual(os.getpgid(child), parent)
+                    cancel.set()
+                    thread.join(15)
+                    self.assertFalse(thread.is_alive())
+                    self.assertEqual(results, [False])
+                    self.assertEqual(test.status.current().state, STATES.ABORTED)
+                    kill_group.assert_called_once_with(parent, signal.SIGKILL)
+                finally:
+                    cancel.set()
+                    thread.join(15)
+                    for process in processes:
+                        if process.poll() is None:
+                            try:
+                                group = os.getpgid(process.pid)
+                            except ProcessLookupError:
+                                pass
+                            else:
+                                if group == process.pid:
+                                    real_killpg(process.pid, signal.SIGKILL)
+                                else:
+                                    if child is not None:
+                                        try:
+                                            os.kill(child, signal.SIGKILL)
+                                        except ProcessLookupError:
+                                            pass
+                                    process.kill()
+                        process.wait(timeout=5)
 
     def test_cancel_during_build_preparation_does_not_launch(self):
         """Cancellation during source setup prevents script execution."""

@@ -26,6 +26,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reported a build failure when an unfinished build cannot be removed or its
   completion marker cannot be written, rather than treating the build as
   successful. Builds waiting for a lock also respond to cancellation.
+- Avoided a potential subprocess launch deadlock when builds run in
+  multithreaded Pavilion processes.
 - Fixed Spack 1.0 test builds so copied run environments can load packages
   after their shared build directory has been removed.
 - Fixed Python 3.14 tar extraction to retain directory permissions while

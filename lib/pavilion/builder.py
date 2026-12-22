@@ -790,7 +790,7 @@ class TestBuilder:
 
                 proc = subprocess.Popen(cmd,
                                         cwd=build_dir.as_posix(),
-                                        preexec_fn=os.setsid,
+                                        start_new_session=True,
                                         stdout=build_log,
                                         stderr=build_log,
                                         stdin=subprocess.DEVNULL)
