@@ -206,6 +206,116 @@ class CancelCmdTests(PavTestCase):
         self.assertFalse(thread.is_alive())
         self.assertFalse(lock_path.exists())
 
+    def test_cleanup_reports_expired_build_locks(self):
+        """Report blocked paths without removing expired locks or artifacts."""
+        cases = (('build', 'build'), ('build', 'reference'),
+                 ('spack', 'build'), ('spack', 'reference'),
+                 ('references', 'reference'), ('staged', 'build'),
+                 ('log', 'build'))
+        for artifact, lock_type in cases:
+            for verbose in (False, True):
+                with self.subTest(artifact=artifact, lock=lock_type,
+                                  verbose=verbose), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    builds = root/'builds'
+                    tests = root/'test_runs'
+                    builds.mkdir()
+                    tests.mkdir()
+                    name = 'a123456789abcdef'
+                    build = builds/name
+                    if artifact == 'build':
+                        target = build
+                        target.mkdir()
+                    elif artifact == 'spack':
+                        target = root/'spack_installs'/name
+                        target.mkdir(parents=True)
+                    elif artifact == 'references':
+                        target = root/'build_refs'/name
+                        target.mkdir(parents=True)
+                        (target/'s1.1').touch()
+                    elif artifact == 'staged':
+                        target = builds/(clean._STAGING_PREFIX + name + '--' +
+                                         uuid.uuid4().hex)
+                        target.mkdir()
+                    else:
+                        target = build.with_suffix('.log')
+                        target.touch()
+                    lock_path = (builder._build_reference_lock_path(build)
+                                 if lock_type == 'reference'
+                                 else build.with_suffix('.lock'))
+                    owner = builder._BuildLock(lock_path, lifetime=-60)
+                    with owner:
+                        if artifact == 'log':
+                            msgs = clean.delete_lingering_build_files(
+                                {'max_threads': 1}, builds, tests, verbose)
+                        else:
+                            count, msgs = clean.delete_unused_builds(
+                                {'max_threads': 1}, builds, tests, verbose)
+                            self.assertEqual(count, 0)
+                        self.assertEqual(len(msgs), 1, msgs)
+                        self.assertIn(str(lock_path), msgs[0])
+                        self.assertIn('may still be in use', msgs[0])
+                        self.assertIn('Verify its owner has stopped', msgs[0])
+                        self.assertIn('lock and its claim file', msgs[0])
+                        self.assertTrue(target.exists())
+                        self.assertTrue(lock_path.exists())
+                        self.assertTrue(owner._claimfile.exists())
+
+    def test_cleanup_keeps_ordinary_contention_quiet(self):
+        """A fresh lock skips cleanup without warning or removal."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            build = builds/'a123456789abcdef'
+            build.mkdir()
+            lock_path = build.with_suffix('.lock')
+            with builder._BuildLock(lock_path):
+                for verbose in (False, True):
+                    count, msgs = clean.delete_unused_builds(
+                        {'max_threads': 1}, builds, tests, verbose)
+                    self.assertEqual((count, msgs), (0, []))
+                    self.assertTrue(build.exists())
+                    self.assertTrue(lock_path.exists())
+
+    def test_clean_command_reports_expired_locks(self):
+        """Both normal and verbose cleanup show the recovery message."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            builds = root/'builds'
+            tests = root/'test_runs'
+            builds.mkdir()
+            tests.mkdir()
+            build = builds/'a123456789abcdef'
+            build.mkdir()
+            build.with_suffix('.log').touch()
+            lock_path = build.with_suffix('.lock')
+            clean_cmd = commands.get_command('clean')
+            with builder._BuildLock(lock_path, lifetime=-60):
+                for verbose in (False, True):
+                    with self.subTest(verbose=verbose):
+                        clean_cmd.silence()
+                        flags = ['clean', '--verbose'] if verbose else ['clean']
+                        args = arguments.get_parser().parse_args(flags)
+                        configs = {'test': {'working_dir': root}}
+                        with mock.patch.object(self.pav_cfg, 'configs', configs), \
+                                mock.patch.object(clean, 'delete_tests',
+                                                  return_value=(0, [])), \
+                                mock.patch.object(clean, 'delete_series',
+                                                  return_value=(0, [])), \
+                                mock.patch.object(clean, 'clean_groups',
+                                                  return_value=(0, [])):
+                            self.assertEqual(clean_cmd.run(self.pav_cfg, args), 0)
+                        output = clean_cmd.outfile.getvalue()
+                        self.assertIn(str(lock_path), output)
+                        self.assertEqual(
+                            output.count('Verify its owner has stopped'), 1)
+                        self.assertIn('lock and its claim file', output)
+                        self.assertTrue(build.exists())
+
     def test_clean_scans_used_builds_once_per_pass(self):
         """Each cleanup pass scans test runs once regardless of candidates."""
         builds = self.working_dir/'builds'

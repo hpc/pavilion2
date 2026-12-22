@@ -2,12 +2,15 @@
 import errno
 import os
 import shutil
+import time
 import uuid
 from bisect import bisect_right
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import List, Tuple
 
 from flufl.lock import LockError
+from flufl.lock._lockfile import CLOCK_SLOP
 
 from pavilion import dir_db
 from pavilion import groups
@@ -20,6 +23,34 @@ from pavilion.test_ids import TestID
 
 _STAGING_PREFIX = '.pav-clean-'
 _REFERENCE_SWEEP_BATCH_SIZE = 32
+
+
+@contextmanager
+def _cleanup_file_lock(path: Path):
+    """Try a build lock and diagnose a lease that appears expired."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(_build_file_lock(path, timeout=0))
+        except LockTimeoutError as err:
+            try:
+                expired = (path.stat().st_mtime + CLOCK_SLOP.total_seconds()
+                           < time.time())
+            except FileNotFoundError:
+                expired = False
+            if expired:
+                raise LockfileError(
+                    "Build lock {} appears expired but may still be in use. "
+                    "Verify its owner has stopped before removing the lock "
+                    "and its claim file.".format(path)) from err
+            raise
+        yield
+
+
+def _report_expired_lock(msgs: List[str], err: LockfileError) -> None:
+    """Report each blocked lock once per cleanup pass."""
+    message = str(err)
+    if message not in msgs:
+        msgs.append(message)
 
 
 def _stage_build_artifacts(build_path: Path, spack_path: Path = None):
@@ -111,12 +142,13 @@ def _remove_abandoned_staged(parent: Path, builds_dir: Path, msgs):
         build_path = builds_dir/name
         try:
             # A cleaner still staging or rolling back holds these locks.
-            with _build_file_lock(_build_reference_lock_path(build_path),
-                                  timeout=0), \
-                    _build_file_lock(build_path.with_suffix('.lock'),
-                                     timeout=0):
+            with _cleanup_file_lock(_build_reference_lock_path(build_path)), \
+                    _cleanup_file_lock(build_path.with_suffix('.lock')):
                 pass
-        except (LockTimeoutError, LockfileError, FileNotFoundError):
+        except (LockTimeoutError, FileNotFoundError):
+            continue
+        except LockfileError as err:
+            _report_expired_lock(msgs, err)
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not check staged build artifact {}: {}"
@@ -177,15 +209,18 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                      or TestID.is_valid_id(path.name))):
             continue
         try:
-            with _build_file_lock(_build_reference_lock_path(path), timeout=0), \
-                    _build_file_lock(path.with_suffix('.lock'), timeout=0):
+            with _cleanup_file_lock(_build_reference_lock_path(path)), \
+                    _cleanup_file_lock(path.with_suffix('.lock')):
                 if not path.is_dir():
                     continue
                 if _has_live_build_references(builds_dir, path.name, tests_dir):
                     continue
                 staged = _stage_build_artifacts(
                     path, spack_installs_dir/path.name)
-        except (LockTimeoutError, LockfileError):
+        except LockTimeoutError:
+            continue
+        except LockfileError as err:
+            _report_expired_lock(msgs, err)
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not remove build {}: {}"
@@ -208,17 +243,18 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
 
             build_path = builds_dir/path.name
             try:
-                with _build_file_lock(_build_reference_lock_path(build_path),
-                                      timeout=0), \
-                        _build_file_lock(build_path.with_suffix('.lock'),
-                                         timeout=0):
+                with _cleanup_file_lock(_build_reference_lock_path(build_path)), \
+                        _cleanup_file_lock(build_path.with_suffix('.lock')):
                     if not path.is_dir():
                         continue
                     if _has_live_build_references(builds_dir, path.name, tests_dir):
                         continue
                     had_build = build_path.exists()
                     staged = _stage_build_artifacts(build_path, path)
-            except (LockTimeoutError, LockfileError):
+            except LockTimeoutError:
+                continue
+            except LockfileError as err:
+                _report_expired_lock(msgs, err)
                 continue
             except (OSError, LockError) as err:
                 msgs.append("Could not remove build or Spack install "
@@ -241,7 +277,10 @@ def delete_unused_builds(pav_cfg, builds_dir: Path, tests_dir: Path, verbose: bo
                 continue
             try:
                 _prune_build_references(builds_dir, refs, tests_dir)
-            except (LockTimeoutError, LockfileError, FileNotFoundError):
+            except (LockTimeoutError, FileNotFoundError):
+                continue
+            except LockfileError as err:
+                _report_expired_lock(msgs, err)
                 continue
             except (OSError, LockError) as err:
                 msgs.append("Could not clean build references {}: {}"
@@ -335,7 +374,7 @@ def _prune_build_references(builds_dir: Path, refs: Path,
     offset = 0
     ordered = None
     while offset < len(entries):
-        with _build_file_lock(lock_path, timeout=0):
+        with _cleanup_file_lock(lock_path):
             if not refs.is_dir():
                 return
             if ordered is None:
@@ -351,7 +390,7 @@ def _prune_build_references(builds_dir: Path, refs: Path,
             cursor_path.write_text(batch[-1])
             offset += len(batch)
     # Publishers hold the same lock while creating references.
-    with _build_file_lock(lock_path, timeout=0):
+    with _cleanup_file_lock(lock_path):
         try:
             refs.rmdir()
         except FileNotFoundError:
@@ -420,16 +459,18 @@ def delete_lingering_build_files(pav_cfg, build_dir: Path, tests_dir: Path,
             continue
         try:
             build_path = build_dir/path.stem
-            with _build_file_lock(_build_reference_lock_path(build_path),
-                                  timeout=0), \
-                    _build_file_lock(path.with_suffix('.lock'), timeout=0):
+            with _cleanup_file_lock(_build_reference_lock_path(build_path)), \
+                    _cleanup_file_lock(path.with_suffix('.lock')):
                 if _has_live_build_references(build_dir, path.stem, tests_dir):
                     continue
                 path.unlink()
                 if verbose:
                     msgs.append("Removed lingering build file {}."
                                 .format(path.name))
-        except (LockTimeoutError, LockfileError, FileNotFoundError):
+        except (LockTimeoutError, FileNotFoundError):
+            continue
+        except LockfileError as err:
+            _report_expired_lock(msgs, err)
             continue
         except (OSError, LockError) as err:
             msgs.append("Could not remove lingering build file {}: {}"

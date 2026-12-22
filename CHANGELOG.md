@@ -13,7 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unfinished build while another process is building it. Build locks are
   renewed while held and are not automatically broken on expiry; an
   administrator must verify that the owner has stopped before removing an
-  expired lock and its claim file.
+  expired lock and its claim file. Cleanup reports locks that appear expired
+  and identifies the recovery needed.
 - Prevented `pav clean` from removing an active build or its lock, including
   when a test starts after cleanup scans the working directory. Reused builds
   are also protected while they are copied into test run directories.
